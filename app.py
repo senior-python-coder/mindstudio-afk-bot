@@ -279,7 +279,7 @@ class Bot:
         s.id, s.cfg, s.status, s.pos, s.attempt = bid, cfg, "offline", None, 0
         s.stop_ev, s.thread, s.conn, s.lock = threading.Event(), None, None, threading.Lock()
         s.gy, s.cancel, s.since, s.P = 0.0, False, None, None
-        s.auth_t = {}
+        s.auth_t, s.hint_n, s.last_n = {}, None, None
 
     def log(s, msg, lvl="info"):
         e = {"t": time.strftime("%H:%M:%S"), "bot": s.cfg["name"], "lvl": lvl, "msg": msg}
@@ -296,6 +296,15 @@ class Bot:
             if k == "login": s.say(f"/login {AUTH_PW}", "Avtomatik kirish (/login) yuborildi")
             else: s.say(f"/register {AUTH_PW} {AUTH_PW}", "Avtomatik ro'yxatdan o'tish (/register) yuborildi")
         except ValueError: pass
+
+    def pack(s, nm, rest, state, N):
+        """Server resurs-paket yuborsa, yuklamasdan 'qabul qilindi / yuklandi' deb javob beramiz (majburiy paketda kick bo'lmasligi uchun)."""
+        try:
+            if nm == "add_resource_pack": pre = rest[:16]
+            elif N < 107: bb = Buf(rest); bb.string(); pre = vs(bb.string())
+            else: pre = b""
+        except ProtocolError: return
+        for r in (3, 0): s.sb("resource_pack_receive", pre + vi(r), state)
 
     def set_status(s, st):
         if st == "online" and s.status != "online": s.since = time.time()
@@ -330,7 +339,14 @@ class Bot:
             try: s.session(ev)
             except Kicked as e:
                 s.log(f"Serverdan chiqarildi: {e}", "err"); h = explain(str(e))
-                if h: s.log(h, "err"); break
+                if h:
+                    s.log(h, "err"); v = re.search(r"\b(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)\b", str(e)); pn = None
+                    if v and s.cfg["version"] == "auto":
+                        try: pn = proto_of(v.group(1))
+                        except Exception: pn = None
+                    if pn and pn != s.last_n:       # server o'z versiyasini aytdi: shu bilan darrov qayta ulanamiz
+                        s.hint_n = pn; s.log(f"Server versiyasi {v.group(1)} (protokol {pn}) deb aniqlandi, shu bilan qayta uriniladi", "warn"); continue
+                    break
             except Fatal as e: s.log(str(e), "err"); break
             except socket.timeout: s.log("Server javob bermadi (vaqt tugadi). Server o'chiq, manzil/port noto'g'ri yoki versiya mos emas bo'lishi mumkin", "err")
             except OSError as e:
@@ -359,17 +375,22 @@ class Bot:
         host, port, name, want = s.cfg["host"], s.cfg["port"], s.cfg["name"], s.cfg["version"]
         ip = resolve(host)
         s.log(f"{host}:{port} manziliga ulanilmoqda...")
-        pr, md = None, ""
-        try:
-            n, pr, md, on, mx = ping_info(ip, host, port)
-            s.log(f"Server: {n} (protokol {pr}), o'yinchilar {on}/{mx}. Xabar: {md[:70]}")
-        except Exception as e:
-            s.log(f"Server holatini olib bo'lmadi: {e}", "warn")
-        if any(k in md.lower() for k in ("offline", "starting", "loading", "queue", "preparing", "saving", "stopping")):
+        pr, md, vn = None, "", ""
+        for i in range(3):
+            try:
+                n, pr, md, on, mx = ping_info(ip, host, port); vn = str(n or "")
+                s.log(f"Server: {n} (protokol {pr}), o'yinchilar {on}/{mx}. Xabar: {md[:70]}"); break
+            except Exception as e:
+                if i == 2: s.log(f"Server holatini olib bo'lmadi: {e}", "warn")
+                elif ev.wait(2): return
+        if host.endswith("aternos.me") and any(k in (md + " " + vn).lower() for k in ("offline", "starting", "loading", "queue", "preparing", "saving", "stopping")):
             raise ConnectionError("Aternos serveri hali tayyor emas (o'chiq yoki yonmoqda). Serverni Aternos saytidan yoqing")
-        N = pr if want == "auto" else proto_of(want)
-        if not isinstance(N, int) or N < 47:
-            raise Fatal("Server versiyasini aniqlab bo'lmadi. Panelda versiyani qo'lda yozing (masalan 1.20.4)")
+        if want == "auto":
+            N = s.hint_n or (pr if isinstance(pr, int) and pr >= 47 else None)
+            if N is None: raise ConnectionError("Server versiyasi aniqlanmadi (server hali yonayotgan bo'lishi mumkin). Qayta uriniladi; doim chiqsa, panelda versiyani qo'lda yozing (masalan 1.20.4)")
+        else: N = proto_of(want)
+        if N < 47: raise Fatal("Versiya juda eski (eng past: 1.8.9)")
+        s.last_n = N
         P = s.P = get_proto(N)
         s.log(f"Ulanish protokoli: Minecraft {P.name} (protokol {N})")
         if P.approx:
@@ -407,10 +428,13 @@ class Bot:
                     elif nm == "keep_alive": s.sb("keep_alive", rest, state)
                     elif nm == "ping": s.sb("pong", rest, state)
                     elif nm == "select_known_packs": s.sb("select_known_packs", vi(0), state)
+                    elif nm == "code_of_conduct": s.sb("accept_code_of_conduct", b"", state)
+                    elif nm in ("add_resource_pack", "resource_pack_send"): s.pack(nm, rest, state, N)
                     elif nm == "finish_configuration": s.sb("finish_configuration", b"", state); state = "play"; play()
                 elif nm in ("kick_disconnect", "disconnect"): raise Kicked(txt(b, N))
                 elif nm == "keep_alive": s.sb("keep_alive", rest)
                 elif nm == "ping": s.sb("pong", rest)
+                elif nm in ("add_resource_pack", "resource_pack_send"): s.pack(nm, rest, "play", N)
                 elif nm == "login": s.log("O'yin dunyosiga qo'shildi", "ok")
                 elif nm == "position":
                     if N >= 768:
