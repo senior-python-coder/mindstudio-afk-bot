@@ -12,8 +12,8 @@ PORT = int(os.environ.get("PORT", "5000"))
 DATA_FILE = os.environ.get("DATA_FILE", "bots.json")
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
 # ===== SHU YERGA O'Z SERVERINGIZ MANZILINI YOZING (yoki Render'da SERVER_HOST / SERVER_PORT o'zgaruvchilarini qo'ying) =====
-SERVER_HOST = os.environ.get("SERVER_HOST") or ""            # masalan: "serverim.aternos.me"
-SERVER_PORT = int(os.environ.get("SERVER_PORT") or 25565)    # Aternos ko'rsatgan port, masalan 12345
+SERVER_HOST = os.environ.get("deko-team.aternos.me") or "deko-team.aternos.me"            # masalan: "serverim.aternos.me"
+SERVER_PORT = int(os.environ.get("26569") or 26569)    # Aternos ko'rsatgan port, masalan 12345
 # ==========================================================================================================
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD")
 if not PASSWORD:
