@@ -12,8 +12,8 @@ PORT = int(os.environ.get("PORT", "5000"))
 DATA_FILE = os.environ.get("DATA_FILE", "bots.json")
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
 # ===== SHU YERGA O'Z SERVERINGIZ MANZILINI YOZING (yoki Render'da SERVER_HOST / SERVER_PORT o'zgaruvchilarini qo'ying) =====
-SERVER_HOST = os.environ.get("deko-team.aternos.me") or "deko-team.aternos.me"            # masalan: "serverim.aternos.me"
-SERVER_PORT = int(os.environ.get("26569") or 26569)    # Aternos ko'rsatgan port, masalan 12345
+SERVER_HOST = os.environ.get("SERVER_HOST") or "deko-team.aternos.me"   # ozingizning serveringiz manzili
+SERVER_PORT = int(os.environ.get("SERVER_PORT") or 26569)    # Aternos portingiz
 # ==========================================================================================================
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD")
 if not PASSWORD:
@@ -520,7 +520,7 @@ def index():
 DASH = r"""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MindStudio AFK Boshqaruv</title><style>
 :root{--red:#e11d2e;--card:rgba(28,28,32,.62);--b:rgba(255,255,255,.08)}*{box-sizing:border-box}
-body{margin:0;background:#050505 radial-gradient(circle at 15% 0,#3d050d 0,transparent 45%),radial-gradient(circle at 90% 40%,#2a0509 0,transparent 40%);background-attachment:fixed;color:#eee;font-family:system-ui,Segoe UI,Roboto,sans-serif}
+html{min-height:100%;background:radial-gradient(circle at 15% 0,#3d050d 0,transparent 45%),radial-gradient(circle at 90% 40%,#2a0509 0,transparent 40%),#050505;background-attachment:fixed}body{margin:0;color:#eee;font-family:system-ui,Segoe UI,Roboto,sans-serif}
 header{display:flex;justify-content:space-between;align-items:center;padding:16px 28px;border-bottom:1px solid var(--b);backdrop-filter:blur(14px);position:sticky;top:0;z-index:5;background:#050505cc}
 h1{font-size:20px;margin:0}h1 b{color:#ef2b3d}h2{font-size:15px;margin:0 0 14px;text-transform:uppercase;letter-spacing:.08em;color:#ff6b78}a{color:#aaa;text-decoration:none;font-size:14px}a:hover{color:#fff}
 main{max-width:1200px;margin:auto;padding:24px;display:grid;gap:20px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}
