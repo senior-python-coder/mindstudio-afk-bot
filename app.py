@@ -12,9 +12,25 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 PORT = int(os.environ.get("PORT", "5000"))
 DATA_FILE = os.environ.get("DATA_FILE", "bots.json")
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
+SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "settings.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f: d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError: return {}
+    except (OSError, ValueError) as e: print("[OGOHLANTIRISH] settings.json o'qilmadi:", e, flush=True); return {}
+
+
+SET = load_settings()
+_a, _p = SET.get("auth") if isinstance(SET.get("auth"), dict) else {}, SET.get("selfPing") if isinstance(SET.get("selfPing"), dict) else {}
+AUTH_PW = (os.environ.get("AUTH_PASSWORD") or str(_a.get("password") or "")) if _a.get("enabled", True) else ""   # avto /register /login paroli
+PING_URL = os.environ.get("SELF_PING_URL") or str(_p.get("url") or "") or os.environ.get("RENDER_EXTERNAL_URL") or ""
+PING_EVERY = max(60, int(_p.get("intervalSeconds") or 600)) if _p.get("enabled", True) else 0
 # ===== SHU YERGA O'Z SERVERINGIZ MANZILINI YOZING (yoki Render'da SERVER_HOST / SERVER_PORT o'zgaruvchilarini qo'ying) =====
-SERVER_HOST = os.environ.get("SERVER_HOST") or "deko-team.aternos.me"   # server manzili
-SERVER_PORT = int(os.environ.get("SERVER_PORT") or 26569)    # Aternos porti
+SERVER_HOST = os.environ.get("SERVER_HOST") or str(SET.get("host") or "") or "deko-team.aternos.me"   # server manzili
+SERVER_PORT = int(os.environ.get("SERVER_PORT") or SET.get("port") or 26569)    # Aternos porti
 # ==========================================================================================================
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD")
 if not PASSWORD:
@@ -263,10 +279,23 @@ class Bot:
         s.id, s.cfg, s.status, s.pos, s.attempt = bid, cfg, "offline", None, 0
         s.stop_ev, s.thread, s.conn, s.lock = threading.Event(), None, None, threading.Lock()
         s.gy, s.cancel, s.since, s.P = 0.0, False, None, None
+        s.auth_t = {}
 
     def log(s, msg, lvl="info"):
         e = {"t": time.strftime("%H:%M:%S"), "bot": s.cfg["name"], "lvl": lvl, "msg": msg}
         LOGS.append(e); socketio.emit("log", e)
+
+    def auth(s, t):
+        """Server /register yoki /login so'rasa, settings.json dagi parol bilan avtomatik javob beradi."""
+        if not AUTH_PW: return
+        l, now = t.lower(), time.time()
+        k = "login" if "/login" in l else "register" if "/register" in l else None
+        if not k or now - s.auth_t.get(k, 0) < 4: return
+        s.auth_t[k] = now
+        try:
+            if k == "login": s.say(f"/login {AUTH_PW}", "Avtomatik kirish (/login) yuborildi")
+            else: s.say(f"/register {AUTH_PW} {AUTH_PW}", "Avtomatik ro'yxatdan o'tish (/register) yuborildi")
+        except ValueError: pass
 
     def set_status(s, st):
         if st == "online" and s.status != "online": s.since = time.time()
@@ -396,12 +425,13 @@ class Bot:
                     if tid is not None: s.sb("teleport_confirm", vi(tid))
                     if N >= 770 and not loaded: loaded = True; s.sb("player_loaded")
                 elif nm in ("system_chat", "chat", "player_chat"):
-                    try: s.log("Chat: " + chat_text(nm, b, N), "chat")
-                    except Exception: pass
+                    try: t = chat_text(nm, b, N); s.log("Chat: " + t, "chat")
+                    except Exception: t = ""
+                    if t: s.auth(t)
         finally:
             alive.set()
 
-    def say(s, text):
+    def say(s, text, quiet=None):
         N = s.P.n if s.P else 0
         if s.status != "online" or not s.conn: raise ValueError("Bot serverda emas")
         text = re.sub(r"[\x00-\x1f\x7f§]", "", text).strip()[:100 if N < 315 else 256]
@@ -416,7 +446,7 @@ class Bot:
             s.sb("chat_command", vs(text[1:]) if N >= 766 else vs(text[1:]) + struct.pack(">qq", ts, 0) + vi(0) + vi(0) + b"\0\0\0")
         else:
             s.sb("chat_message", vs(text) + struct.pack(">qqB", ts, 0, 0) + vi(0) + b"\0\0\0" + (b"\0" if N >= 770 else b""))
-        s.log("Yozdi: " + text, "chat")
+        s.log(quiet or ("Yozdi: " + text), "chat")
 
     def mover(s, c, ev, alive):
         mv, tick, seq, nxt, walk, jv, arrived = s.cfg["move"], 0, 0, time.time() + 3, None, None, False
@@ -602,6 +632,17 @@ def ticker():
         socketio.sleep(2); socketio.emit("state", snapshot())
 
 
+def self_ping():
+    """Render bepul rejimida 15 daqiqa so'rovsiz qolsa uxlab qoladi, shuning uchun o'z manzilimizga vaqti-vaqti bilan so'rov yuboramiz."""
+    url = PING_URL.rstrip("/") + "/healthz"
+    if not url.startswith(("http://", "https://")): return
+    print(f"[SELF-PING] Har {PING_EVERY} soniyada: {url}", flush=True)
+    while True:
+        time.sleep(PING_EVERY)
+        try: urllib.request.urlopen(url, timeout=15).read(64)
+        except Exception as e: print("[SELF-PING] xato:", e, flush=True)
+
+
 def shutdown():
     for b in list(BOTS.values()): b.stop()
 
@@ -777,13 +818,15 @@ if not (HOST_RE.match(SERVER_HOST.lower()) and 1 <= SERVER_PORT <= 65535):
     SERVER_HOST, SERVER_PORT = "", 25565
 elif not BOTS:
     try:
-        _b = clean({"name": os.environ.get("BOT_NAME") or "MindBot01", "host": SERVER_HOST, "port": SERVER_PORT,
-                    "move": {"mode": "human"}, "chat": {}})
+        _m, _c, _r = (SET.get(k) if isinstance(SET.get(k), dict) else {} for k in ("move", "chat", "reconnect"))
+        _b = clean({"name": os.environ.get("BOT_NAME") or str(SET.get("name") or "") or "MindBot01", "host": SERVER_HOST, "port": SERVER_PORT,
+                    "version": SET.get("version", "auto"), "move": {"mode": "human", **_m}, "chat": _c, "reconnect": _r})
         BOTS["asosiy"] = Bot("asosiy", _b); persist()
     except ValueError as e: print("[OGOHLANTIRISH] standart bot yaratilmadi:", e, flush=True)
 SERVER_HOST = SERVER_HOST.lower()
 atexit.register(shutdown)
 socketio.start_background_task(ticker)
+if PING_URL and PING_EVERY: threading.Thread(target=self_ping, daemon=True).start()
 
 if __name__ == "__main__":
     socketio.run(app, host="0.0.0.0", port=PORT, allow_unsafe_werkzeug=True)
