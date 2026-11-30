@@ -1,0 +1,11 @@
+{
+  "host": "deko-team.aternos.me",
+  "port": 26569,
+  "name": "MindBot01",
+  "version": "auto",
+  "move": { "mode": "human" },
+  "chat": { "enabled": false, "messages": ["Salom!"], "random": true, "interval": 60 },
+  "reconnect": { "enabled": true, "max": 5, "delay": 30 },
+  "auth": { "enabled": true, "password": "" },
+  "selfPing": { "enabled": true, "url": "", "intervalSeconds": 600 }
+}
