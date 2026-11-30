@@ -166,13 +166,15 @@ class Bot:
     def __init__(s, bid, cfg):
         s.id, s.cfg, s.status, s.pos, s.attempt = bid, cfg, "offline", None, 0
         s.stop_ev, s.thread, s.conn, s.lock = threading.Event(), None, None, threading.Lock()
-        s.gy, s.cancel = 0.0, False
+        s.gy, s.cancel, s.since = 0.0, False, None
 
     def log(s, msg, lvl="info"):
         e = {"t": time.strftime("%H:%M:%S"), "bot": s.cfg["name"], "lvl": lvl, "msg": msg}
         LOGS.append(e); socketio.emit("log", e)
 
-    def set_status(s, st): s.status = st; socketio.emit("state", snapshot())
+    def set_status(s, st):
+        if st == "online" and s.status != "online": s.since = time.time()
+        s.status = st; socketio.emit("state", snapshot())
 
     def start(s):
         with s.lock:
@@ -203,7 +205,7 @@ class Bot:
             try: s.session(ev)
             except Kicked as e: s.log(f"Serverdan chiqarildi: {e}", "err")
             except Fatal as e: s.log(str(e), "err"); break
-            except socket.timeout: s.log("Server javob bermadi (vaqt tugadi)", "err")
+            except socket.timeout: s.log("Server javob bermadi (vaqt tugadi). Server o'chiq, manzil/port noto'g'ri yoki versiya mos emas bo'lishi mumkin", "err")
             except OSError as e:
                 if not ev.is_set(): s.log(f"Ulanish xatosi: {e}", "err")
             except (ProtocolError, zlib.error, struct.error, ValueError, RecursionError) as e:
@@ -226,11 +228,12 @@ class Bot:
         ip = resolve(host)
         s.log(f"{host}:{port} manziliga ulanilmoqda...")
         sock = socket.create_connection((ip, port), timeout=10)
-        sock.settimeout(60); sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(15); sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         c = McConn(sock); s.conn = c
         if ev.is_set(): return
         c.send(0, vi(PROTO) + vs(host) + struct.pack(">H", port) + vi(2))
         c.send(0, vs(name) + offline_uuid(name).bytes)
+        s.log("TCP ulandi, kirish so'rovi yuborildi. Server javobi kutilmoqda...")
         state, alive = "login", threading.Event()
         try:
             while not ev.is_set():
@@ -241,20 +244,21 @@ class Bot:
                     if pid == 3: c.thr = b.varint()
                     elif pid == 4: c.send(2, vi(b.varint()) + b"\x00")
                     elif pid == 2:
-                        c.send(3); state = "config"
+                        s.log("Server kirishni qabul qildi, sozlash bosqichi", "ok"); c.send(3); state = "config"
                         c.send(0, vs("uz_uz") + bytes([8]) + vi(0) + b"\x01\x7f" + vi(1) + b"\x00\x01")
                 elif state == "config":
                     if pid == 1: raise Kicked(nbt_text(b))
                     if pid == 3: c.send(3, b.take(8))
                     elif pid == 4: c.send(4, b.take(4))
                     elif pid == 2:
-                        c.send(2); state = "play"
+                        c.send(2); state = "play"; sock.settimeout(60)
+                        s.set_status("online"); s.log("Serverga kirdi (o'yin bosqichi)", "ok")
                         threading.Thread(target=s.mover, args=(c, ev, alive), daemon=True).start()
                 else:
                     if pid == CB_KICK: raise Kicked(nbt_text(b))
                     elif pid == CB_KA: c.send(PK_ROT_KA, b.take(8))
                     elif pid == CB_LOGIN:
-                        s.set_status("online"); s.log("Serverga muvaffaqiyatli kirdi", "ok")
+                        s.log("O'yin dunyosiga qo'shildi", "ok")
                     elif pid == CB_POS:
                         x, y, z, yaw, pit, fl = b.unpack("dddffB"); tid = b.varint()
                         o = s.pos or dict(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0)
@@ -342,6 +346,7 @@ class Bot:
 
 def snapshot():
     bs = [{"id": b.id, "cfg": b.cfg, "status": b.status, "attempt": b.attempt,
+           "up": int(time.time() - b.since) if b.status == "online" and b.since else None,
            "pos": {k: round(v, 1) for k, v in b.pos.items()} if b.pos else None} for b in list(BOTS.values())]
     return {"bots": bs, "total": len(bs), "online": sum(b["status"] == "online" for b in bs),
             "offline": sum(b["status"] == "offline" for b in bs), "active": sum(b["status"] != "offline" for b in bs)}
@@ -535,8 +540,13 @@ input,select{width:100%;padding:10px;border-radius:10px;border:1px solid #333;ba
 textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #333;background:#0c0c0e;color:#fff;font:14px system-ui;resize:vertical}
 #bg{position:fixed;inset:0;z-index:-1;width:100%;height:100%}h1 b{background:linear-gradient(90deg,#ef2b3d,#ff8a94,#ef2b3d);background-size:200%;-webkit-background-clip:text;color:transparent;animation:sh 4s linear infinite}
 @keyframes sh{to{background-position:200%}}.card{box-shadow:0 8px 30px #0008,inset 0 1px 0 #ffffff10}.stat b{text-shadow:0 0 22px currentColor}.bot{animation:none}.pri{box-shadow:0 0 18px #e11d2e55}
+.pill{display:flex;gap:8px;align-items:center;font-size:13px;color:#aaa}.dot{width:9px;height:9px;border-radius:50%;background:#f87171;box-shadow:0 0 10px #f87171;transition:.3s}.dot.on{background:#4ade80;box-shadow:0 0 10px #4ade80}
+.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}.tabs button.a{background:var(--red);border-color:var(--red)}#map{width:100%;height:230px;border-radius:12px;background:#000a;display:block}
+.card{position:relative;overflow:hidden}.card::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(280px circle at var(--mx,50%) var(--my,-60%),#e11d2e24,transparent 60%)}
+::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#4a0b13;border-radius:9px}.stat b{font-variant-numeric:tabular-nums}.bot:hover{border-color:#e11d2e55;background:#1a0709aa}
+#con[data-f=chat] div:not(.chat),#con[data-f=err] div:not(.err),#con[data-f=ok] div:not(.ok){display:none}
 </style></head><body><canvas id="bg"></canvas>
-<header><h1>MindStudio <b>AFK</b> Boshqaruv</h1><a href="/logout">Chiqish</a></header>
+<header><h1>MindStudio <b>AFK</b> Boshqaruv</h1><div class="row" style="gap:18px"><span class="pill"><i class="dot" id="cd"></i><span id="ct">Ulanmoqda</span></span><a href="/logout">Chiqish</a></div></header>
 <main>
 <section><h2>Umumiy ko'rinish</h2><div class="stats">
 <div class="card stat"><span>Jami botlar</span><b id="s1">0</b></div><div class="card stat"><span>Onlayn botlar</span><b id="s2">0</b></div>
@@ -563,7 +573,8 @@ textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #333;backgr
 <div class="chk"><label><input type="checkbox" id="rc" checked> Avtomatik qayta ulanish</label></div>
 <div class="g2"><div><label>Maksimal urinishlar (0-20)</label><input id="rmax" type="number" value="5" min="0" max="20"></div><div><label>Kutish (soniya)</label><input id="rdel" type="number" value="30" min="5"></div></div>
 <div class="btns"><button class="pri" id="save">SAQLASH</button><button id="clr">YANGI BOT</button></div></section></div>
-<section class="card"><h2>Jonli konsol</h2><div id="con"></div>
+<section class="card"><h2>Bot izi xaritasi</h2><div class="tabs"><select id="mb" style="width:auto"></select><span class="muted" style="align-self:center">Bot yurgan yo'l (X - gorizontal, Z - vertikal)</span></div><canvas id="map"></canvas></section>
+<section class="card"><h2>Jonli konsol</h2><div class="tabs" id="flt"><button class="a" data-f="">Hammasi</button><button data-f="chat">Chat</button><button data-f="err">Xatolar</button><button data-f="ok">Muvaffaqiyat</button><button id="cc">Tozalash</button></div><div id="con"></div>
 <div class="btns"><select id="sb" style="width:auto"></select><input id="sm" placeholder="Bot nomidan chatga yozing yoki /buyruq yuboring" maxlength="256" style="flex:1;min-width:180px"><button class="pri" id="ss">YUBORISH</button></div></section>
 </main><div id="toast"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script><script>
@@ -579,7 +590,24 @@ $('#sm').onkeydown=e=>{if(e.key=='Enter')$('#ss').click()};
 (()=>{const c=$('#bg'),x=c.getContext('2d');let P=[];const rs=()=>{c.width=innerWidth;c.height=innerHeight;P=Array.from({length:Math.min(70,innerWidth/18|0)},()=>({x:Math.random()*c.width,y:Math.random()*c.height,r:Math.random()*2+.6,v:Math.random()*.3+.1}))};rs();addEventListener('resize',rs);
 (function f(){x.clearRect(0,0,c.width,c.height);for(const p of P){p.y-=p.v;if(p.y<-5){p.y=c.height+5;p.x=Math.random()*c.width}x.fillStyle='rgba(239,43,61,.35)';x.beginPath();x.arc(p.x,p.y,p.r,0,7);x.fill()}requestAnimationFrame(f)})()})();
 const DH="__HOST__",DP="__PORT__";
-const so=io();let bots=[],tt;
+const so=io(),TR={};
+so.on('connect',()=>{$('#cd').className='dot on';$('#ct').textContent='Jonli aloqa'});
+so.on('disconnect',()=>{$('#cd').className='dot';$('#ct').textContent='Aloqa uzildi'});
+function fmt(s){const h=s/3600|0,m=s%3600/60|0;return(h?h+' soat ':'')+(m?m+' daq ':'')+s%60+' s'}
+function upd(d){d.bots.forEach(b=>{const p=document.querySelector(`.ps[data-id="${b.id}"]`),u=document.querySelector(`.up[data-id="${b.id}"]`);
+if(p)p.textContent=b.pos?`Joylashuv: X ${b.pos.x} Y ${b.pos.y} Z ${b.pos.z}`:"Joylashuv: noma'lum";
+if(u)u.textContent=b.up!=null?' · Onlayn: '+fmt(b.up):'';
+if(b.pos){const t=TR[b.id]=TR[b.id]||[],l=t[t.length-1];if(!l||l.x!=b.pos.x||l.z!=b.pos.z){t.push({x:b.pos.x,z:b.pos.z});if(t.length>300)t.shift()}}});
+const s=$('#mb'),v=s.value,o=d.bots.map(b=>`<option value="${b.id}">${esc(b.cfg.name)}</option>`).join('');if(s.dataset.h!==o){s.dataset.h=o;s.innerHTML=o;if(v)s.value=v}draw()}
+function draw(){const cv=$('#map'),k=devicePixelRatio,w=cv.width=cv.clientWidth*k,h=cv.height=cv.clientHeight*k,x=cv.getContext('2d'),t=TR[$('#mb').value]||[];
+x.strokeStyle='#ffffff10';x.lineWidth=1;for(let i=0;i<=10;i++){x.beginPath();x.moveTo(i*w/10,0);x.lineTo(i*w/10,h);x.stroke();x.beginPath();x.moveTo(0,i*h/10);x.lineTo(w,i*h/10);x.stroke()}
+x.fillStyle='#888';x.font=`${12*k}px system-ui`;if(!t.length){x.fillText("Joylashuv ma'lumoti kutilmoqda...",14,24);return}
+const xs=t.map(p=>p.x),zs=t.map(p=>p.z),cx=(Math.min(...xs)+Math.max(...xs))/2,cz=(Math.min(...zs)+Math.max(...zs))/2,sp=Math.max(20,Math.max(...xs)-Math.min(...xs),Math.max(...zs)-Math.min(...zs))*1.3,sc=Math.min(w,h)/sp,P=p=>[w/2+(p.x-cx)*sc,h/2+(p.z-cz)*sc];
+x.strokeStyle='#e11d2e';x.lineWidth=2*k;x.beginPath();t.forEach((p,i)=>{const[a,b]=P(p);i?x.lineTo(a,b):x.moveTo(a,b)});x.stroke();
+const e=t[t.length-1],[a,b]=P(e);x.fillStyle='#ef2b3d';x.shadowColor='#ef2b3d';x.shadowBlur=18;x.beginPath();x.arc(a,b,6*k,0,7);x.fill();x.shadowBlur=0;x.fillStyle='#bbb';x.fillText(`X ${e.x}   Z ${e.z}`,14,h-12)}
+$('#mb').onchange=draw;addEventListener('resize',draw);
+$('#flt').onclick=e=>{const b=e.target;if(b.id=='cc'){$('#con').innerHTML='';return}if(b.dataset.f===undefined)return;$('#con').dataset.f=b.dataset.f;[...$('#flt').children].forEach(x=>x.classList.toggle('a',x==b))};
+document.addEventListener('mousemove',e=>{const c=e.target.closest&&e.target.closest('.card');if(c){const r=c.getBoundingClientRect();c.style.setProperty('--mx',e.clientX-r.left+'px');c.style.setProperty('--my',e.clientY-r.top+'px')}});let bots=[],tt;
 function toast(m){const t=$('#toast');t.textContent=m;t.className='s';clearTimeout(tt);tt=setTimeout(()=>t.className='',3200)}
 const ack=r=>toast(r&&r.msg?r.msg:'Bajarildi');
 $('#acts').innerHTML=Object.entries(AC).map(([k,v])=>`<label><input type="checkbox" value="${k}" ${k=='forward'||k=='jump'||k=='look'?'checked':''}> ${v}</label>`).join('');
@@ -587,9 +615,9 @@ so.on('connect_error',()=>toast("Ulanish rad etildi. Qayta kiring."));
 so.on('state',d=>{bots=d.bots;cnt('#s1',d.total);cnt('#s2',d.online);cnt('#s3',d.offline);cnt('#s4',d.active);
 setList(bots.length?bots.map(b=>{const off=b.status=='offline';return `<div class="bot ${b.status}"><div class="row"><h3>${esc(b.cfg.name)}</h3><span class="badge">${ST[b.status]}</span></div>
 <div class="muted">${esc(b.cfg.host)}:${b.cfg.port} · Java ${b.cfg.version} · ${MD[b.cfg.move.mode]}</div>
-<div class="muted">${b.pos?`Joylashuv: X ${b.pos.x} Y ${b.pos.y} Z ${b.pos.z}`:'Joylashuv: noma\'lum'} · Qayta ulanish urinishi: ${b.attempt}/${b.cfg.reconnect.max}</div>
+<div class="muted"><span class="ps" data-id="${b.id}"></span> · Qayta ulanish: ${b.attempt}/${b.cfg.reconnect.max}<span class="up" data-id="${b.id}"></span></div>
 <div class="btns" data-id="${b.id}"><button class="pri" data-c="start" ${off?'':'disabled'}>ISHGA TUSHIRISH</button><button data-c="stop" ${off?'disabled':''}>TO'XTATISH</button>
-<button data-c="reconnect">QAYTA ULASH</button><button data-c="disconnect" ${off?'disabled':''}>UZISH</button><button data-c="edit">TAHRIRLASH</button><button data-c="del">O'CHIRISH</button></div></div>`}).join(''):'<p class="muted">Hozircha botlar yo\'q. O\'ngdagi shakl orqali bot qo\'shing.</p>');fillSel()});
+<button data-c="reconnect">QAYTA ULASH</button><button data-c="disconnect" ${off?'disabled':''}>UZISH</button><button data-c="edit">TAHRIRLASH</button><button data-c="del">O'CHIRISH</button></div></div>`}).join(''):'<p class="muted">Hozircha botlar yo\'q. O\'ngdagi shakl orqali bot qo\'shing.</p>');fillSel();upd(d)});
 function line(e){const c=$('#con'),d=document.createElement('div');d.className=e.lvl;d.textContent=`[${e.t}] [${e.bot}] ${e.msg}`;c.appendChild(d);while(c.children.length>500)c.firstChild.remove();c.scrollTop=c.scrollHeight}
 so.on('log',line);so.on('logs',l=>{$('#con').innerHTML='';l.forEach(line)});
 $('#list').onclick=e=>{const c=e.target.dataset.c,id=e.target.parentNode.dataset.id;if(!c)return;
