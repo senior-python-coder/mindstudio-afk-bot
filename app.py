@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """MindStudio AFK Boshqaruv - Minecraft Java (oflayn rejim) AFK bot menejeri. Muallif: MindStudio.
-Faqat bot ulanishiga ruxsat beradigan serverlar uchun. Aternos cheklovlarini aylanib o'tish YO'Q."""
+Faqat bot ulanishiga ruxsat beradigan serverlar uchun. Aternos cheklovlarini aylanib o'tish YO'Q.
+Qo'llab-quvvatlanadigan versiyalar: 1.8.9 (protokol 47) dan 26.3 (protokol 777) gacha."""
 import atexit, functools, hashlib, hmac, ipaddress, json, math, os, random, re, secrets
-import socket, struct, threading, time, uuid, zlib
+import socket, struct, threading, time, urllib.request, uuid, zlib
 from collections import deque
 from flask import Flask, request, session, redirect, render_template_string
 from flask_socketio import SocketIO, emit
@@ -12,8 +13,8 @@ PORT = int(os.environ.get("PORT", "5000"))
 DATA_FILE = os.environ.get("DATA_FILE", "bots.json")
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
 # ===== SHU YERGA O'Z SERVERINGIZ MANZILINI YOZING (yoki Render'da SERVER_HOST / SERVER_PORT o'zgaruvchilarini qo'ying) =====
-SERVER_HOST = os.environ.get("SERVER_HOST") or "deko-team.aternos.me"   # ozingizning serveringiz manzili
-SERVER_PORT = int(os.environ.get("SERVER_PORT") or 26569)    # Aternos portingiz
+SERVER_HOST = os.environ.get("SERVER_HOST") or "deko-team.aternos.me"   # server manzili
+SERVER_PORT = int(os.environ.get("SERVER_PORT") or 26569)    # Aternos porti
 # ==========================================================================================================
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD")
 if not PASSWORD:
@@ -27,7 +28,7 @@ app.config.update(SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(3
                   SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")))
 socketio = SocketIO(app, async_mode="threading")
 
-# ----------------------------------------------------------------- Protokol (Java 1.20.4, protokol 765)
+# ----------------------------------------------------------------- Protokol (Java 1.8.9 - 26.3, protokol 47 - 777)
 PROTO = 765
 PK_POSROT, PK_ROT_KA = 0x18, 0x15          # serverbound (play): pos+rot, keep alive
 CB_KICK, CB_KA, CB_LOGIN, CB_POS, CB_SYS, CB_CHAT = 0x1B, 0x24, 0x29, 0x3E, 0x6C, 0x37
@@ -155,6 +156,101 @@ def resolve(host):
 
 
 # ----------------------------------------------------------------- Bot
+def ping_info(ip, host, port):
+    with socket.create_connection((ip, port), timeout=6) as sk:
+        sk.settimeout(6); c = McConn(sk)
+        c.send(0, vi(-1) + vs(host) + struct.pack(">H", port) + vi(1)); c.send(0)
+        _, b = c.recv(); j = json.loads(b.string())
+    v, pl = j.get("version", {}), j.get("players", {})
+    md = re.sub("§.", "", flat(j.get("description", ""))).replace("\n", " ").strip()
+    return v.get("name", "?"), v.get("protocol"), md, pl.get("online"), pl.get("max")
+
+
+RAW = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/master/data/"
+CACHE, PLOCK, PMEM = os.environ.get("PROTO_CACHE", "proto_cache"), threading.Lock(), {}
+# Ma'lumotlar bazasida hali yo'q yangi versiyalar uchun zaxira jadval (versiya nomi -> protokol raqami)
+EXTRA = {"26.3": 777, "26.2": 776, "26.1.2": 775, "26.1.1": 775, "26.1": 775}
+
+
+def fetch_json(rel):
+    fp, old = os.path.join(CACHE, rel.replace("/", "_")), None
+    try:
+        with open(fp, encoding="utf-8") as f: old = json.load(f)
+        if time.time() - os.path.getmtime(fp) < 86400: return old      # kesh 24 soat yangi turadi
+    except (OSError, ValueError): pass
+    try:
+        with urllib.request.urlopen(RAW + rel, timeout=25) as r: raw = r.read(8_000_000)
+        d = json.loads(raw)
+    except (OSError, ValueError):
+        if old is not None: return old                                  # internet yo'q bo'lsa eski keshdan foydalanamiz
+        raise
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f: f.write(raw.decode("utf-8"))
+    except OSError: pass
+    return d
+
+
+class Proto:
+    def __init__(s, n):
+        s.n, s.out, s.inn, s.approx = n, {}, {}, False
+        vs_, dp = fetch_json("pc/common/protocolVersions.json"), fetch_json("dataPaths.json")["pc"]
+        have = {}
+        for e in vs_:
+            k = e.get("minecraftVersion")
+            if e.get("releaseType", "release") == "release" and k in dp and "protocol" in dp[k]: have.setdefault(e.get("version"), k)
+        key = have.get(n)
+        if not key:
+            lower = [v for v in have if isinstance(v, int) and v < n]
+            if not lower: raise Fatal(f"Protokol {n} uchun ma'lumot topilmadi (bu versiya hali bazada yo'q bo'lishi mumkin)")
+            key, s.approx = have[max(lower)], True      # eng yaqin eski versiya jadvali (yangi versiya bazada yo'q)
+        s.name, pj = key, fetch_json(dp[key]["protocol"] + "/protocol.json")
+        for st in ("login", "configuration", "play"):
+            for dr in ("toServer", "toClient"):
+                try: m = pj[st][dr]["types"]["packet"][1][0]["type"][1]["mappings"]
+                except (KeyError, IndexError, TypeError): continue
+                if dr == "toServer": s.out[st] = {v: int(k, 16) for k, v in m.items()}
+                else: s.inn[st] = {int(k, 16): v for k, v in m.items()}
+        if "play" not in s.out or "play" not in s.inn: raise Fatal(f"{key} uchun paket jadvali to'liq emas")
+
+
+def get_proto(n):
+    with PLOCK:
+        if n not in PMEM:
+            try: PMEM[n] = Proto(n)
+            except (OSError, ValueError, KeyError) as e:
+                raise Fatal(f"Protokol ma'lumotlarini yuklab bo'lmadi ({e}). Internet kerak (GitHub: PrismarineJS/minecraft-data)")
+        return PMEM[n]
+
+
+def proto_of(ver):
+    for e in fetch_json("pc/common/protocolVersions.json"):
+        if e.get("minecraftVersion") == ver: return e["version"]
+    if ver in EXTRA: return EXTRA[ver]
+    raise Fatal(f"Versiya {ver} ma'lumotlar bazasida topilmadi. 'avto' ni tanlang yoki boshqa versiya yozing")
+
+
+def txt(b, n): return nbt_text(b) if n >= 765 else flat(json.loads(b.string()))
+
+
+def chat_text(nm, b, n):
+    if nm == "player_chat":
+        if n < 761: raise ValueError("qo'llanmaydi")
+        b.take(16); b.varint()
+        if b.take(1)[0]: b.take(256)
+        return b.string()
+    return flat(json.loads(b.string())) if nm == "chat" else txt(b, n)
+
+
+def explain(t):
+    l = t.lower()
+    if any(k in l for k in ("outdated", "incompatible", "unsupported")):
+        return "Server versiyasi bot bilan mos emas (bot 1.8.9 - 26.3 oralig'ini qo'llaydi). Panelda versiyani 'avto' qiling yoki serverning aniq versiyasini yozing."
+    if "whitelist" in l or "white-list" in l: return "Bot oq ro'yxatda yo'q. Serverda `/whitelist add <bot_nomi>` yozing."
+    if "banned" in l: return "Bot serverda bloklangan (ban)."
+    return None
+
+
 LOGS = deque(maxlen=500)
 BOTS, BLOCK = {}, threading.Lock()
 UZ = {"forward": "oldinga", "backward": "orqaga", "left": "chapga", "right": "o'ngga",
@@ -166,7 +262,7 @@ class Bot:
     def __init__(s, bid, cfg):
         s.id, s.cfg, s.status, s.pos, s.attempt = bid, cfg, "offline", None, 0
         s.stop_ev, s.thread, s.conn, s.lock = threading.Event(), None, None, threading.Lock()
-        s.gy, s.cancel, s.since = 0.0, False, None
+        s.gy, s.cancel, s.since, s.P = 0.0, False, None, None
 
     def log(s, msg, lvl="info"):
         e = {"t": time.strftime("%H:%M:%S"), "bot": s.cfg["name"], "lvl": lvl, "msg": msg}
@@ -203,7 +299,9 @@ class Bot:
         while not ev.is_set():
             s.set_status("connecting" if s.attempt == 0 else "reconnecting")
             try: s.session(ev)
-            except Kicked as e: s.log(f"Serverdan chiqarildi: {e}", "err")
+            except Kicked as e:
+                s.log(f"Serverdan chiqarildi: {e}", "err"); h = explain(str(e))
+                if h: s.log(h, "err"); break
             except Fatal as e: s.log(str(e), "err"); break
             except socket.timeout: s.log("Server javob bermadi (vaqt tugadi). Server o'chiq, manzil/port noto'g'ri yoki versiya mos emas bo'lishi mumkin", "err")
             except OSError as e:
@@ -223,66 +321,101 @@ class Bot:
             if ev.wait(r["delay"]): break
         s.set_status("offline"); s.log("Bot to'xtadi")
 
+    def sb(s, name, payload=b"", state="play"):
+        c, P = s.conn, s.P
+        i = P.out.get(state, {}).get(name) if P else None
+        if c and i is not None: c.send(i, payload)
+
     def session(s, ev):
-        host, port, name = s.cfg["host"], s.cfg["port"], s.cfg["name"]
+        host, port, name, want = s.cfg["host"], s.cfg["port"], s.cfg["name"], s.cfg["version"]
         ip = resolve(host)
         s.log(f"{host}:{port} manziliga ulanilmoqda...")
+        pr, md = None, ""
+        try:
+            n, pr, md, on, mx = ping_info(ip, host, port)
+            s.log(f"Server: {n} (protokol {pr}), o'yinchilar {on}/{mx}. Xabar: {md[:70]}")
+        except Exception as e:
+            s.log(f"Server holatini olib bo'lmadi: {e}", "warn")
+        if any(k in md.lower() for k in ("offline", "starting", "loading", "queue", "preparing", "saving", "stopping")):
+            raise ConnectionError("Aternos serveri hali tayyor emas (o'chiq yoki yonmoqda). Serverni Aternos saytidan yoqing")
+        N = pr if want == "auto" else proto_of(want)
+        if not isinstance(N, int) or N < 47:
+            raise Fatal("Server versiyasini aniqlab bo'lmadi. Panelda versiyani qo'lda yozing (masalan 1.20.4)")
+        P = s.P = get_proto(N)
+        s.log(f"Ulanish protokoli: Minecraft {P.name} (protokol {N})")
+        if P.approx:
+            s.log(f"Diqqat: protokol {N} uchun aniq jadval bazada yo'q, eng yaqin eski jadval ({P.name}) ishlatilmoqda. Paket raqamlari mos kelmasa, bot uzilishi mumkin", "warn")
         sock = socket.create_connection((ip, port), timeout=10)
-        sock.settimeout(15); sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(30); sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         c = McConn(sock); s.conn = c
         if ev.is_set(): return
-        c.send(0, vi(PROTO) + vs(host) + struct.pack(">H", port) + vi(2))
-        c.send(0, vs(name) + offline_uuid(name).bytes)
+        c.send(0, vi(N) + vs(host) + struct.pack(">H", port) + vi(2))
+        u = offline_uuid(name).bytes
+        c.send(0, vs(name) + (b"" if N < 759 else b"\0\1" + u if N < 761 else b"\1" + u if N < 764 else u))
         s.log("TCP ulandi, kirish so'rovi yuborildi. Server javobi kutilmoqda...")
-        state, alive = "login", threading.Event()
+        state, alive, loaded = "login", threading.Event(), False
+
+        def play():
+            sock.settimeout(60); s.set_status("online"); s.log("Serverga kirdi (o'yin bosqichi)", "ok")
+            threading.Thread(target=s.mover, args=(c, ev, alive), daemon=True).start()
         try:
             while not ev.is_set():
                 pid, b = c.recv()
+                rest = b.d[b.p:]
                 if state == "login":
                     if pid == 0: raise Kicked(flat(json.loads(b.string())))
-                    if pid == 1: raise Fatal("Server onlayn rejimda (litsenziyali akkaunt talab qiladi). Bu versiya faqat oflayn rejimni qo'llaydi.")
+                    if pid == 1: raise Fatal("Server onlayn rejimda (litsenziyali akkaunt talab qiladi). Aternos'da Cracked yoqing (bot faqat oflayn rejimni qo'llaydi).")
                     if pid == 3: c.thr = b.varint()
                     elif pid == 4: c.send(2, vi(b.varint()) + b"\x00")
                     elif pid == 2:
-                        s.log("Server kirishni qabul qildi, sozlash bosqichi", "ok"); c.send(3); state = "config"
-                        c.send(0, vs("uz_uz") + bytes([8]) + vi(0) + b"\x01\x7f" + vi(1) + b"\x00\x01")
-                elif state == "config":
-                    if pid == 1: raise Kicked(nbt_text(b))
-                    if pid == 3: c.send(3, b.take(8))
-                    elif pid == 4: c.send(4, b.take(4))
-                    elif pid == 2:
-                        c.send(2); state = "play"; sock.settimeout(60)
-                        s.set_status("online"); s.log("Serverga kirdi (o'yin bosqichi)", "ok")
-                        threading.Thread(target=s.mover, args=(c, ev, alive), daemon=True).start()
-                else:
-                    if pid == CB_KICK: raise Kicked(nbt_text(b))
-                    elif pid == CB_KA: c.send(PK_ROT_KA, b.take(8))
-                    elif pid == CB_LOGIN:
-                        s.log("O'yin dunyosiga qo'shildi", "ok")
-                    elif pid == CB_POS:
-                        x, y, z, yaw, pit, fl = b.unpack("dddffB"); tid = b.varint()
-                        o = s.pos or dict(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0)
-                        s.pos = dict(x=x + (o["x"] if fl & 1 else 0), y=y + (o["y"] if fl & 2 else 0),
-                                     z=z + (o["z"] if fl & 4 else 0), yaw=yaw + (o["yaw"] if fl & 8 else 0),
-                                     pitch=pit + (o["pitch"] if fl & 16 else 0))
-                        s.gy, s.cancel = s.pos["y"], True
-                        c.send(0, vi(tid))
-                    elif pid == CB_SYS: s.log("Chat: " + nbt_text(b), "chat")
-                    elif pid == CB_CHAT:
-                        b.take(16); b.varint()
-                        if b.take(1)[0]: b.take(256)
-                        s.log("Chat: " + b.string(), "chat")
+                        s.log("Server kirishni qabul qildi", "ok")
+                        if N >= 764: c.send(3); state = "configuration"
+                        else: state = "play"; play()
+                    continue
+                nm = P.inn.get(state, {}).get(pid)
+                if state == "configuration":
+                    if nm == "disconnect": raise Kicked(txt(b, N))
+                    elif nm == "keep_alive": s.sb("keep_alive", rest, state)
+                    elif nm == "ping": s.sb("pong", rest, state)
+                    elif nm == "select_known_packs": s.sb("select_known_packs", vi(0), state)
+                    elif nm == "finish_configuration": s.sb("finish_configuration", b"", state); state = "play"; play()
+                elif nm in ("kick_disconnect", "disconnect"): raise Kicked(txt(b, N))
+                elif nm == "keep_alive": s.sb("keep_alive", rest)
+                elif nm == "ping": s.sb("pong", rest)
+                elif nm == "login": s.log("O'yin dunyosiga qo'shildi", "ok")
+                elif nm == "position":
+                    if N >= 768:
+                        tid = b.varint(); x, y, z = b.unpack("ddd"); b.take(24); yaw, pit = b.unpack("ff"); fl = b.unpack("i")[0]
+                    else:
+                        x, y, z, yaw, pit, fl = b.unpack("dddffB"); tid = b.varint() if N >= 107 else None
+                    o = s.pos or dict(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0)
+                    s.pos = dict(x=x + (o["x"] if fl & 1 else 0), y=y + (o["y"] if fl & 2 else 0),
+                                 z=z + (o["z"] if fl & 4 else 0), yaw=yaw + (o["yaw"] if fl & 8 else 0),
+                                 pitch=pit + (o["pitch"] if fl & 16 else 0))
+                    s.gy, s.cancel = s.pos["y"], True
+                    if tid is not None: s.sb("teleport_confirm", vi(tid))
+                    if N >= 770 and not loaded: loaded = True; s.sb("player_loaded")
+                elif nm in ("system_chat", "chat", "player_chat"):
+                    try: s.log("Chat: " + chat_text(nm, b, N), "chat")
+                    except Exception: pass
         finally:
             alive.set()
 
     def say(s, text):
-        c = s.conn
-        if s.status != "online" or not c: raise ValueError("Bot serverda emas")
-        text = re.sub(r"[\x00-\x1f\x7f§]", "", text).strip()[:256]
+        N = s.P.n if s.P else 0
+        if s.status != "online" or not s.conn: raise ValueError("Bot serverda emas")
+        text = re.sub(r"[\x00-\x1f\x7f§]", "", text).strip()[:100 if N < 315 else 256]
         if not text: raise ValueError("Xabar bo'sh")
         ts = int(time.time() * 1000)
-        if text.startswith("/"): c.send(0x04, vs(text[1:]) + struct.pack(">qq", ts, 0) + vi(0) + vi(0) + b"\0\0\0")
-        else: c.send(0x05, vs(text) + struct.pack(">qqB", ts, 0, 0) + vi(0) + b"\0\0\0")
+        if N < 759: s.sb("chat", vs(text))
+        elif N < 761:
+            cmd = text.startswith("/")
+            s.sb("chat_command" if cmd else "chat_message", vs(text[1:] if cmd else text) + struct.pack(">qq", ts, 0) + vi(0) + b"\0"
+                 + (vi(0) + b"\0" if N >= 760 else b""))
+        elif text.startswith("/"):
+            s.sb("chat_command", vs(text[1:]) if N >= 766 else vs(text[1:]) + struct.pack(">qq", ts, 0) + vi(0) + vi(0) + b"\0\0\0")
+        else:
+            s.sb("chat_message", vs(text) + struct.pack(">qqB", ts, 0, 0) + vi(0) + b"\0\0\0" + (b"\0" if N >= 770 else b""))
         s.log("Yozdi: " + text, "chat")
 
     def mover(s, c, ev, alive):
@@ -339,7 +472,8 @@ class Bot:
                     p["y"] += jv; jv = (jv - 0.08) * 0.98; moved = True
                     if p["y"] <= s.gy: p["y"], jv = s.gy, None
                 if moved or tick % 20 == 0:
-                    c.send(PK_POSROT, struct.pack(">dddffB", p["x"], p["y"], p["z"], p["yaw"], p["pitch"], 1 if jv is None else 0))
+                    s.sb("position_look", struct.pack(">dddffB", p["x"], p["y"], p["z"], p["yaw"], p["pitch"], 1 if jv is None else 0))
+                s.sb("tick_end")
         except OSError:
             pass
 
@@ -366,7 +500,9 @@ def clean(d):
     host = str(d.get("host", "")).strip().lower()
     if not HOST_RE.match(host): raise ValueError("Server manzili noto'g'ri")
     if d.get("edition", "java") != "java": raise ValueError("Faqat Java nashri qo'llab-quvvatlanadi")
-    if d.get("version", "1.20.4") != "1.20.4": raise ValueError("Faqat 1.20.4 versiyasi qo'llab-quvvatlanadi")
+    ver = str(d.get("version", "auto")).strip().lower()
+    ver = "auto" if ver in ("avto", "auto", "") else ver
+    if not re.fullmatch(r"auto|\d{1,2}(\.\d{1,2}){1,2}", ver): raise ValueError("Versiya noto'g'ri (masalan: avto, 1.8.9, 1.21.4, 26.3)")
     if d.get("auth", "offline") != "offline": raise ValueError("Faqat oflayn autentifikatsiya qo'llab-quvvatlanadi")
     m, r, ch = d.get("move") or {}, d.get("reconnect") or {}, d.get("chat") or {}
     ms = ch.get("messages") if isinstance(ch.get("messages"), list) else []
@@ -375,7 +511,7 @@ def clean(d):
     mode = m.get("mode", "none")
     if mode not in MODES: raise ValueError("Harakat rejimi noto'g'ri")
     return {"name": name, "host": host, "port": num(d.get("port", 25565), 1, 65535, "Port 1 dan 65535 gacha bo'lishi kerak", int),
-            "version": "1.20.4", "edition": "java", "auth": "offline",
+            "version": ver, "edition": "java", "auth": "offline",
             "move": {"mode": mode, "actions": [a for a in ACTS if a in acts],
                      "interval": num(m.get("interval", 5), 1, 3600, "Harakat oralig'i 1-3600 soniya", float),
                      "x": num(m.get("x", 0), -3e7, 3e7, "X koordinata noto'g'ri"),
@@ -508,6 +644,11 @@ def login():
     return render_template_string(LOGIN, err=err, csrf=session["csrf"])
 
 
+@app.route("/healthz")
+def healthz():
+    return "ok", 200, {"Content-Type": "text/plain"}
+
+
 @app.route("/logout")
 def logout(): session.clear(); return redirect("/login")
 
@@ -556,8 +697,8 @@ textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #333;backgr
 <section class="card"><h2>Bot sozlamalari</h2><input type="hidden" id="id">
 <label>Bot nomi (nik)</label><input id="name" maxlength="16" placeholder="MindBot01">
 <div class="g2"><div><label>Server manzili</label><input id="host" value="__HOST__" placeholder="play.misol.uz"></div><div><label>Server porti</label><input id="port" type="number" value="__PORT__"></div></div>
-<div class="g3"><div><label>Nashr</label><select id="edition"><option value="java">Java</option></select></div><div><label>Minecraft versiyasi</label><select id="version"><option value="1.20.4">1.20.4</option></select></div><div><label>Autentifikatsiya</label><select id="auth"><option value="offline">Oflayn (parolsiz)</option></select></div></div>
-<p class="muted">Bedrock nashri va litsenziyali (onlayn) akkaunt hozircha qo'llab-quvvatlanmaydi.</p>
+<div class="g3"><div><label>Nashr</label><select id="edition"><option value="java">Java</option></select></div><div><label>Minecraft versiyasi</label><input id="version" value="avto" list="vl" placeholder="avto"><datalist id="vl"><option value="avto"><option value="1.8.9"><option value="1.12.2"><option value="1.16.5"><option value="1.18.2"><option value="1.19.4"><option value="1.20.4"><option value="1.21.1"><option value="1.21.4"><option value="1.21.11"><option value="26.1"><option value="26.2"><option value="26.3"></datalist></div><div><label>Autentifikatsiya</label><select id="auth"><option value="offline">Oflayn (parolsiz)</option></select></div></div>
+<p class="muted">Versiya "avto" bo'lsa, bot server versiyasini o'zi aniqlaydi. Bedrock va litsenziyali (onlayn) akkaunt qo'llab-quvvatlanmaydi.</p>
 <h2 style="margin-top:16px">Harakat tizimi</h2>
 <label>Harakat rejimi</label><select id="mode"><option value="none">Harakatsiz</option><option value="pattern">Ketma-ket (tanlangan harakatlar)</option><option value="random">Tasodifiy</option><option value="coords">Koordinataga borish</option><option value="human">Oddiy o'yinchi (tabiiy harakat)</option></select>
 <label>Harakatlar</label><div class="chk" id="acts"></div>
@@ -614,7 +755,7 @@ $('#acts').innerHTML=Object.entries(AC).map(([k,v])=>`<label><input type="checkb
 so.on('connect_error',()=>toast("Ulanish rad etildi. Qayta kiring."));
 so.on('state',d=>{bots=d.bots;cnt('#s1',d.total);cnt('#s2',d.online);cnt('#s3',d.offline);cnt('#s4',d.active);
 setList(bots.length?bots.map(b=>{const off=b.status=='offline';return `<div class="bot ${b.status}"><div class="row"><h3>${esc(b.cfg.name)}</h3><span class="badge">${ST[b.status]}</span></div>
-<div class="muted">${esc(b.cfg.host)}:${b.cfg.port} · Java ${b.cfg.version} · ${MD[b.cfg.move.mode]}</div>
+<div class="muted">${esc(b.cfg.host)}:${b.cfg.port} · Java ${b.cfg.version=='auto'?'avto':b.cfg.version} · ${MD[b.cfg.move.mode]}</div>
 <div class="muted"><span class="ps" data-id="${b.id}"></span> · Qayta ulanish: ${b.attempt}/${b.cfg.reconnect.max}<span class="up" data-id="${b.id}"></span></div>
 <div class="btns" data-id="${b.id}"><button class="pri" data-c="start" ${off?'':'disabled'}>ISHGA TUSHIRISH</button><button data-c="stop" ${off?'disabled':''}>TO'XTATISH</button>
 <button data-c="reconnect">QAYTA ULASH</button><button data-c="disconnect" ${off?'disabled':''}>UZISH</button><button data-c="edit">TAHRIRLASH</button><button data-c="del">O'CHIRISH</button></div></div>`}).join(''):'<p class="muted">Hozircha botlar yo\'q. O\'ngdagi shakl orqali bot qo\'shing.</p>');fillSel();upd(d)});
@@ -622,7 +763,7 @@ function line(e){const c=$('#con'),d=document.createElement('div');d.className=e
 so.on('log',line);so.on('logs',l=>{$('#con').innerHTML='';l.forEach(line)});
 $('#list').onclick=e=>{const c=e.target.dataset.c,id=e.target.parentNode.dataset.id;if(!c)return;
 if(c=='edit')return fill(bots.find(b=>b.id==id));if(c=='del'){if(confirm("Bot o'chirilsinmi?"))so.emit('delete_bot',id,ack);return}so.emit('cmd',{id,cmd:c},ack)};
-function fill(b){const c=b.cfg;$('#id').value=b.id;for(const k of['name','host','port'])$('#'+k).value=c[k];$('#mode').value=c.move.mode;$('#interval').value=c.move.interval;
+function fill(b){const c=b.cfg;$('#id').value=b.id;for(const k of['name','host','port'])$('#'+k).value=c[k];$('#version').value=c.version=='auto'?'avto':c.version;$('#mode').value=c.move.mode;$('#interval').value=c.move.interval;
 ['x','y','z'].forEach(k=>$('#'+k).value=c.move[k]);document.querySelectorAll('#acts input').forEach(i=>i.checked=c.move.actions.includes(i.value));
 $('#ce').checked=c.chat.enabled;$('#cr').checked=c.chat.random;$('#cm').value=c.chat.messages.join('\n');$('#ci').value=c.chat.interval;$('#rc').checked=c.reconnect.enabled;$('#rmax').value=c.reconnect.max;$('#rdel').value=c.reconnect.delay}
 $('#clr').onclick=()=>{$('#id').value='';$('#name').value='';$('#host').value=DH;$('#port').value=DP};
