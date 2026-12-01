@@ -36,7 +36,7 @@ from flask import Flask, Response, abort, jsonify, redirect, request, session
 try:  # python-telegram-bot ixtiyoriy import: panelsiz test uchun
     from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
                           ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
-    from telegram.error import BadRequest
+    from telegram.error import BadRequest, Conflict
     from telegram.ext import (Application, ApplicationHandlerStop,
                               CallbackQueryHandler, CommandHandler,
                               ContextTypes, ConversationHandler, MessageHandler,
@@ -44,6 +44,7 @@ try:  # python-telegram-bot ixtiyoriy import: panelsiz test uchun
     HAVE_PTB = True
 except ImportError:  # pragma: no cover
     HAVE_PTB = False
+    Conflict = BadRequest = Exception
 
 # ============================================================================
 # 1. SOZLAMALAR (muhit o'zgaruvchilari)
@@ -785,6 +786,7 @@ class Manager:
                 return False, "Bot topilmadi."
             c = MCClient(bot_id)
             self.clients[bot_id] = c
+            set_status(bot_id, "connecting")
             c.start()
             return True, "Bot ishga tushirildi."
 
@@ -869,7 +871,7 @@ STATUS_UZ = {"stopped": "⚪ To'xtatilgan", "connecting": "🟡 Ulanmoqda", "onl
 # ============================================================================
 # 7. TELEGRAM BOT (asosiy boshqaruv markazi)
 # ============================================================================
-TG = {"app": None, "loop": None}
+TG = {"app": None, "loop": None, "status": "o'chiq", "error": "", "username": ""}
 
 
 def notify_owner(owner_id, text):
@@ -878,7 +880,7 @@ def notify_owner(owner_id, text):
         return
     try:
         fut = asyncio.run_coroutine_threadsafe(app_.bot.send_message(owner_id, text, parse_mode="HTML"), loop)
-        fut.add_done_callback(lambda f: f.exception())
+        fut.add_done_callback(lambda f: f.exception() and logger.warning('Telegram xabari yuborilmadi: %s', f.exception()))
     except Exception:
         pass
 
@@ -887,6 +889,12 @@ B_NEW, B_MY, B_SET = "🤖 AFK BOT YARATISH", "📊 MENING BOTLARIM", "⚙️ SO
 B_HELP, B_ABOUT, B_ADMIN = "📖 QO'LLANMA", "ℹ️ LOYIHA HAQIDA", "👑 ADMIN PANEL"
 B_CANCEL, B_OK = "❌ Bekor qilish", "✅ Tasdiqlash"
 MENU_BUTTONS = [B_NEW, B_MY, B_SET, B_HELP, B_ABOUT, B_ADMIN]
+# Tanlangan bot uchun oddiy (pastki) boshqaruv tugmalari
+C_STATUS, C_START, C_STOP = "🟢 Bot holati", "▶️ Botni ishga tushirish", "⏹ Botni to'xtatish"
+C_RESTART, C_WALK, C_JUMP = "🔄 Qayta ulash", "🚶 Avtomatik yurish", "🦘 Avtomatik sakrash"
+C_COORDS, C_LOGS, C_DEL = "📍 Koordinatalar", "📜 Jonli loglar", "🗑 Botni o'chirish"
+C_PANEL, C_BACK = "🎛 Inline panel", "⬅️ Asosiy menyu"
+CTRL_BUTTONS = [C_STATUS, C_START, C_STOP, C_RESTART, C_WALK, C_JUMP, C_COORDS, C_LOGS, C_DEL, C_PANEL, C_BACK]
 S_IP, S_PORT, S_NICK, S_VER, S_CONF = range(5)
 BC_TEXT = 10
 esc = html.escape
@@ -897,6 +905,11 @@ def main_menu(uid):
     if uid == ADMIN_ID:
         rows.append([B_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def control_menu():
+    return ReplyKeyboardMarkup([[C_STATUS], [C_START, C_STOP], [C_RESTART, C_WALK], [C_JUMP, C_COORDS],
+                                [C_LOGS, C_DEL], [C_PANEL, C_BACK]], resize_keyboard=True)
 
 
 def can_access(uid, bot):
@@ -1072,8 +1085,9 @@ async def nb_confirm(update: Update, ctx):
                                         reply_markup=main_menu(uid))
         return ConversationHandler.END
     log_event(bid, "Bot sozlandi")
-    await update.message.reply_text("✅ Bot yaratildi! Endi uni ishga tushirishingiz mumkin.",
-                                    reply_markup=main_menu(uid))
+    ctx.user_data["sel"] = bid
+    await update.message.reply_text("✅ Bot yaratildi! Pastdagi tugmalar bilan boshqaring (▶️ Botni ishga tushirish).",
+                                    reply_markup=control_menu())
     text, markup = bot_panel(get_bot(bid))
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
     return ConversationHandler.END
@@ -1110,7 +1124,8 @@ async def help_text(update: Update, ctx):
     await update.message.reply_text(
         "📖 <b>Qo'llanma</b>\n\n"
         "1️⃣ «🤖 AFK BOT YARATISH» — server IP, port, nik va versiyani kiriting.\n"
-        "2️⃣ «📊 MENING BOTLARIM» — botni tanlang va ▶️ tugmasi bilan ishga tushiring.\n"
+        "2️⃣ «📊 MENING BOTLARIM» — botni tanlang; pastda boshqaruv tugmalari chiqadi (▶️ Botni ishga tushirish va h.k.). "
+        "Natija va xato sababi chatga yoziladi.\n"
         "3️⃣ Panel orqali holat, koordinata va loglarni ko'ring, yurish/sakrashni yoqing yoki o'chiring.\n\n"
         "⚠️ <b>Muhim:</b>\n• Server yoqilgan bo'lishi kerak (bot serverni yoqmaydi).\n"
         "• Bot faqat online-mode o'chirilgan (cracked ruxsat berilgan) serverlarga kira oladi; "
@@ -1156,6 +1171,10 @@ async def on_action(update: Update, ctx):
     if action == "open":
         await q.answer()
         await refresh()
+        if ctx is not None and ctx.user_data.get("sel") != bid:
+            ctx.user_data["sel"] = bid
+            await q.message.reply_text(f"🎛 <b>{esc(bot['nick'])}</b> tanlandi. Pastdagi tugmalar bilan ham boshqarishingiz mumkin.",
+                                       parse_mode="HTML", reply_markup=control_menu())
     elif action == "status":
         info = manager.info(bid)
         txt = f"{STATUS_UZ.get(bot['status'], bot['status'])}"
@@ -1169,10 +1188,12 @@ async def on_action(update: Update, ctx):
         await q.answer(txt[:200], show_alert=True)
         await refresh()
     elif action in ("start", "restart"):
-        fn = manager.start if action == "start" else manager.restart
-        ok, msg = await asyncio.to_thread(fn, bid)
-        await q.answer(msg)
-        await asyncio.sleep(0.6)
+        await q.answer("Ishga tushirilmoqda...")
+
+        async def _send(t):
+            await q.message.reply_text(t, parse_mode="HTML")
+
+        await start_report(_send, bid, action == "restart")
         await refresh()
     elif action == "stop":
         ok, msg = await asyncio.to_thread(manager.stop, bid)
@@ -1232,6 +1253,97 @@ async def on_action(update: Update, ctx):
         await safe_edit(q, "🗑 Bot o'chirildi.")
     else:
         await q.answer()
+
+
+async def selected_bot(update, ctx):
+    uid = update.effective_user.id
+    bot = get_bot(ctx.user_data.get("sel") or 0)
+    if can_access(uid, bot):
+        return bot
+    bots = list_bots(uid)
+    if len(bots) == 1:
+        ctx.user_data["sel"] = bots[0]["id"]
+        return bots[0]
+    ctx.user_data.pop("sel", None)
+    await update.message.reply_text(
+        "Avval «📊 MENING BOTLARIM» dan botni tanlang." if bots else "Sizda hali bot yo'q. «🤖 AFK BOT YARATISH» ni bosing.",
+        reply_markup=main_menu(uid))
+    return None
+
+
+def log_tail(bid, n=6):
+    rows = get_logs(bid, n)
+    return "\n".join(f"[{time.strftime('%H:%M:%S', time.localtime(r['ts']))}] {r['msg']}" for r in rows) or "Loglar yo'q."
+
+
+async def start_report(send, bid, restart=False):
+    """Botni ishga tushiradi va NATIJANI chatga yozadi (muvaffaqiyat yoki xato sababi)."""
+    ok, msg = await asyncio.to_thread(manager.restart if restart else manager.start, bid)
+    await send(("⏳ " + msg + " Natija kutilmoqda...") if ok else ("ℹ️ " + msg))
+    if not ok:
+        return
+    for _ in range(30):  # ~15 soniya
+        await asyncio.sleep(0.5)
+        b = get_bot(bid)
+        if not b or b["status"] in ("online", "error", "disconnected", "stopped"):
+            break
+    b = get_bot(bid)
+    if b:
+        extra = "" if b["status"] != "connecting" else "\n(Hali ulanmoqda, holatni «🟢 Bot holati» bilan tekshiring.)"
+        await send(f"{STATUS_UZ.get(b['status'], b['status'])}{extra}\n<pre>{esc(log_tail(bid))}</pre>")
+
+
+async def ctrl_handler(update: Update, ctx):
+    uid = update.effective_user.id
+    text = update.message.text
+    if text == C_BACK:
+        ctx.user_data.pop("sel", None)
+        await update.message.reply_text("Asosiy menyu 👇", reply_markup=main_menu(uid))
+        return
+    bot = await selected_bot(update, ctx)
+    if not bot:
+        return
+    bid = bot["id"]
+
+    async def send(t, markup=None):
+        await update.message.reply_text(t, parse_mode="HTML", reply_markup=markup)
+
+    if text == C_START:
+        await start_report(send, bid, False)
+    elif text == C_RESTART:
+        await start_report(send, bid, True)
+    elif text == C_STOP:
+        ok, msg = await asyncio.to_thread(manager.stop, bid)
+        await send(("⏹ " if ok else "ℹ️ ") + msg)
+    elif text == C_STATUS:
+        info = manager.info(bid)
+        t = f"🤖 <b>{esc(bot['nick'])}</b>\n📶 {STATUS_UZ.get(bot['status'], bot['status'])}"
+        if info["connected_since"]:
+            t += f"\n⏱ Davomiyligi: {fmt_dur(time.time() - info['connected_since'])}"
+        try:
+            st = await asyncio.to_thread(server_status, bot["host"], bot["port"])
+            t += f"\n🌐 Server: {esc(st['version'])}, {st['online']}/{st['max']} o'yinchi, {st['latency']} ms"
+        except Exception:
+            t += "\n🌐 Server javob bermadi (o'chiq bo'lishi mumkin)."
+        await send(t + f"\n<pre>{esc(log_tail(bid, 4))}</pre>")
+    elif text in (C_WALK, C_JUMP):
+        key = "walk" if text == C_WALK else "jump"
+        new = 0 if bot[key] else 1
+        update_bot(bid, **{key: new})
+        await send(f"{text}: <b>{'yoqildi ✅' if new else 'o‘chirildi ❌'}</b>")
+    elif text == C_COORDS:
+        pos = manager.info(bid)["pos"]
+        await send(f"📍 X={pos[0]:.1f}  Y={pos[1]:.1f}  Z={pos[2]:.1f}" if pos
+                   else "📍 Koordinatalar hali mavjud emas (bot serverda emas).")
+    elif text == C_LOGS:
+        kb = InlineKeyboardMarkup([[_btn("🔄 Yangilash", f"act:logs:{bid}"), _btn("🧹 Tozalash", f"act:clr:{bid}")]])
+        await send(f"📜 <b>{esc(bot['nick'])}</b> — oxirgi loglar\n<pre>{esc(log_tail(bid, 15))[:3500]}</pre>", kb)
+    elif text == C_DEL:
+        await send(f"🗑 <b>{esc(bot['nick'])}</b> botini o'chirishni tasdiqlaysizmi?",
+                   InlineKeyboardMarkup([[_btn("✅ Ha, o'chirish", f"act:delyes:{bid}"), _btn("❌ Yo'q", f"act:open:{bid}")]]))
+    elif text == C_PANEL:
+        t, mk = bot_panel(bot)
+        await send(t, mk)
 
 
 # ---- admin panel
@@ -1334,6 +1446,11 @@ async def bc_send(update: Update, ctx):
 
 
 async def tg_error(update, ctx):
+    if isinstance(ctx.error, Conflict):
+        TG["error"] = "Conflict: shu token bilan boshqa joyda ham bot ishlayapti"
+        logger.error("Telegram Conflict: shu token bilan boshqa joyda (boshqa kompyuter, Render, eski jarayon) "
+                     "bot ishlayapti. Faqat bittasini qoldiring.")
+        return
     logger.error("Telegram xatolik: %s", ctx.error)
     try:
         if isinstance(update, Update) and update.effective_message:
@@ -1345,13 +1462,14 @@ async def tg_error(update, ctx):
 def build_application():
     async def post_init(application):
         TG["loop"] = asyncio.get_running_loop()
-        logger.info("Telegram bot ishga tushdi")
+        TG["status"], TG["error"] = "ishlayapti", ""
+        logger.info("Telegram bot ishga tushdi: @%s — unga /start yuboring", TG["username"] or "?")
 
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
     TG["app"] = application
     application.add_handler(TypeHandler(Update, tg_gate), group=-1)
 
-    menu_filter = filters.Text(MENU_BUTTONS)
+    menu_filter = filters.Text(MENU_BUTTONS + CTRL_BUTTONS)
     fallbacks = [CommandHandler("cancel", conv_cancel), MessageHandler(filters.Text([B_CANCEL]), conv_cancel),
                  MessageHandler(menu_filter, conv_cancel)]
     txt = filters.TEXT & ~filters.COMMAND & ~menu_filter & ~filters.Text([B_CANCEL])
@@ -1372,20 +1490,58 @@ def build_application():
     application.add_handler(MessageHandler(filters.Text([B_HELP]), help_text))
     application.add_handler(MessageHandler(filters.Text([B_ABOUT]), about_text))
     application.add_handler(MessageHandler(filters.Text([B_ADMIN]), admin_panel))
+    application.add_handler(MessageHandler(filters.Text(CTRL_BUTTONS), ctrl_handler))
     application.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:"))
     application.add_handler(CallbackQueryHandler(on_admin, pattern=r"^adm:"))
     application.add_error_handler(tg_error)
     return application
 
 
-def run_telegram():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+def tg_check_token():
+    """Token to'g'riligini va Telegram API ga ulanishni tekshiradi (tokenni logga yozmaydi)."""
+    import urllib.error
+    import urllib.request
     try:
-        application = build_application()
-        application.run_polling(stop_signals=None, close_loop=False, drop_pending_updates=True)
-    except Exception:
-        logger.exception("Telegram bot to'xtadi")
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getMe", timeout=15) as r:
+            return True, json.loads(r.read()).get("result", {}).get("username", "")
+    except urllib.error.HTTPError as e:
+        return False, "TOKEN_INVALID" if e.code in (401, 404) else f"HTTP {e.code}"
+    except Exception as e:
+        return False, f"NET:{e.__class__.__name__}"
+
+
+def run_telegram():
+    delay = 5
+    while True:
+        TG["status"] = "tekshirilmoqda"
+        ok, info = tg_check_token()
+        if not ok and info == "TOKEN_INVALID":
+            TG["status"], TG["error"] = "xato", "Token noto'g'ri"
+            logger.error("TELEGRAM_BOT_TOKEN noto'g'ri yoki bekor qilingan. @BotFather dan tokenni qayta tekshiring.")
+            return
+        if not ok:
+            TG["status"], TG["error"] = "ulanmagan", f"Telegram API ga ulanib bo'lmadi ({info})"
+            logger.error("Telegram API ga ulanib bo'lmadi (%s). %s soniyadan keyin qayta uriniladi.", info, delay)
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+            continue
+        TG["username"] = info
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            application = build_application()
+            application.run_polling(stop_signals=None, close_loop=False, drop_pending_updates=True)
+            return
+        except Exception as e:
+            TG["status"], TG["error"] = "xato", f"Polling to'xtadi: {e.__class__.__name__}"
+            logger.exception("Telegram polling to'xtadi, 15 soniyadan keyin qayta uriniladi")
+        finally:
+            TG["loop"] = None
+            try:
+                loop.close()
+            except Exception:
+                pass
+        time.sleep(15)
 
 
 # ============================================================================
@@ -1518,6 +1674,13 @@ def index():
                     mimetype="text/html")
 
 
+@app.get("/health")
+def health():
+    """Ochiq diagnostika (maxfiy ma'lumotsiz): Telegram bot ishga tushganini tekshirish uchun."""
+    return jsonify(telegram=TG["status"], username=TG["username"], error=TG["error"], ptb_installed=HAVE_PTB,
+                   token_set=bool(TELEGRAM_BOT_TOKEN))
+
+
 @app.get("/api/state")
 @login_required
 def api_state():
@@ -1527,7 +1690,7 @@ def api_state():
     return jsonify(bots=bots, stats={
         "total": len(bots), "online": online, "offline": len(bots) - online,
         "servers": len({(b["host"], b["port"]) for b in bots}),
-        "last": last})
+        "last": last}, telegram={"status": TG["status"], "username": TG["username"], "error": TG["error"]})
 
 
 @app.get("/api/compat")
@@ -1764,6 +1927,7 @@ h("button",{class:"btn sm",onclick:()=>act(b.id,b.paused?"resume":"pause")},b.pa
 h("button",{class:"btn sm",onclick:()=>del(b.id,b.nick)},"🗑")))}
 function home(){const s=S.stats,l=s.last;return h("div",{},h("h2",{},"Bosh sahifa"),h("p",{class:"sub"},"Barcha botlar umumiy ko'rinishi (Telegram bilan bir xil holat)"),
 h("div",{class:"stats"},[["Jami botlar",s.total,"red"],["Ulangan botlar",s.online,""],["Ulanmagan botlar",s.offline,""],["Jami serverlar",s.servers,""]].map(x=>h("div",{class:"stat glass "+x[2]},h("div",{class:"n"},x[1]??0),h("div",{class:"l"},x[0]))),
+h("div",{class:"stat glass"},h("div",{class:"l"},"Telegram bot"),h("div",{class:"t"},(S.telegram?.status||"?")+(S.telegram?.username?" (@"+S.telegram.username+")":"")+(S.telegram?.error?" — "+S.telegram.error:""))),
 h("div",{class:"stat glass"},h("div",{class:"l"},"Oxirgi faoliyat"),h("div",{class:"t"},l?`${tm(l.ts)} — ${l.msg}`:"Hali faoliyat yo'q"))),
 S.bots.length?h("div",{class:"grid"},S.bots.slice(0,3).map(card)):h("div",{class:"empty glass"},"Hali bot yo'q. «Yangi bot» bo'limidan yarating."))}
 function bots(){return h("div",{},h("h2",{},"Mening botlarim"),h("p",{class:"sub"},"Har bir bot uchun alohida boshqaruv"),
@@ -1801,18 +1965,34 @@ load();sse();
 # ============================================================================
 # 10. ISHGA TUSHIRISH
 # ============================================================================
-def main():
+_BOOT_LOCK = threading.Lock()
+_BOOTED = False
+
+
+def bootstrap():
+    """Bir marta ishga tushiradi: baza, sozlamalar, Telegram oqimi (python app.py ham, gunicorn ham)."""
+    global _BOOTED
+    with _BOOT_LOCK:
+        if _BOOTED:
+            return
+        _BOOTED = True
     init_db(DB_PATH)
     configure_app()
     db.execute("UPDATE bots SET status='stopped'")  # oldingi jarayondan qolgan holatlarni tozalash
     if not DASHBOARD_PASSWORD:
         logger.warning("DASHBOARD_PASSWORD o'rnatilmagan: veb-panelga kirish o'chirilgan.")
-    if TELEGRAM_BOT_TOKEN and HAVE_PTB:
-        threading.Thread(target=run_telegram, daemon=True, name="telegram").start()
-    elif not HAVE_PTB:
-        logger.error("python-telegram-bot o'rnatilmagan: pip install -r requirements.txt")
+    if not HAVE_PTB:
+        TG["status"], TG["error"] = "xato", "python-telegram-bot o'rnatilmagan"
+        logger.error("python-telegram-bot 21.x o'rnatilmagan yoki eski versiya: pip install -U -r requirements.txt")
+    elif not TELEGRAM_BOT_TOKEN:
+        TG["status"], TG["error"] = "o'chiq", "TELEGRAM_BOT_TOKEN o'rnatilmagan"
+        logger.error("TELEGRAM_BOT_TOKEN o'rnatilmagan: Telegram bot ishga tushmaydi, faqat veb-panel ishlaydi.")
     else:
-        logger.warning("TELEGRAM_BOT_TOKEN o'rnatilmagan: Telegram bot ishga tushmaydi, faqat veb-panel ishlaydi.")
+        threading.Thread(target=run_telegram, daemon=True, name="telegram").start()
+
+
+def main():
+    bootstrap()
     logger.info("Veb-panel: http://%s:%s", HOST, PORT)
     try:
         app.run(host=HOST, port=PORT, threaded=True, use_reloader=False)
@@ -1822,3 +2002,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+elif os.environ.get("MINDSTUDIO_AUTOSTART", "1") == "1":
+    bootstrap()  # gunicorn app:app -w 1 --threads 8 uchun
