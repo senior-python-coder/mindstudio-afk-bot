@@ -1,856 +1,1824 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""MindStudio AFK Boshqaruv - Minecraft Java (oflayn rejim) AFK bot menejeri. Muallif: MindStudio.
-Faqat bot ulanishiga ruxsat beradigan serverlar uchun. Aternos cheklovlarini aylanib o'tish YO'Q.
-Qo'llab-quvvatlanadigan versiyalar: 1.8.9 (protokol 47) dan 26.3 (protokol 777) gacha."""
-import atexit, functools, hashlib, hmac, ipaddress, json, math, os, random, re, secrets
-import socket, struct, threading, time, urllib.request, uuid, zlib
-from collections import deque
-from flask import Flask, request, session, redirect, render_template_string
-from flask_socketio import SocketIO, emit
-from werkzeug.middleware.proxy_fix import ProxyFix
+"""
+MindStudio-AFK-BOT ULTRA
+Minecraft Java AFK bot boshqaruv tizimi: Telegram bot + Flask veb-panel.
 
-PORT = int(os.environ.get("PORT", "5000"))
-DATA_FILE = os.environ.get("DATA_FILE", "bots.json")
-ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
-SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "settings.json")
+Hamma Python kodi shu bitta faylda (app.py). Ishga tushirish:
+    export TELEGRAM_BOT_TOKEN="..."
+    export DASHBOARD_PASSWORD="..."
+    python app.py
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import json
+import logging
+import math
+import os
+import queue
+import random
+import re
+import secrets
+import socket
+import sqlite3
+import struct
+import threading
+import time
+import uuid
+import zlib
+from functools import wraps
+
+from flask import Flask, Response, abort, jsonify, redirect, request, session
+
+try:  # python-telegram-bot ixtiyoriy import: panelsiz test uchun
+    from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+                          ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
+    from telegram.error import BadRequest
+    from telegram.ext import (Application, ApplicationHandlerStop,
+                              CallbackQueryHandler, CommandHandler,
+                              ContextTypes, ConversationHandler, MessageHandler,
+                              TypeHandler, filters)
+    HAVE_PTB = True
+except ImportError:  # pragma: no cover
+    HAVE_PTB = False
+
+# ============================================================================
+# 1. SOZLAMALAR (muhit o'zgaruvchilari)
+# ============================================================================
+BRAND = "MindStudio"
+DB_PATH = os.environ.get("DB_PATH", "mindstudio.db")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
+# Admin = deko-team.aternos.me egasi (Telegram ID). Kerak bo'lsa ADMIN_TELEGRAM_ID bilan almashtiring.
+ADMIN_ID = int(os.environ.get("ADMIN_TELEGRAM_ID", "8354817361"))
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8080"))
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+MAX_BOTS_PER_USER = int(os.environ.get("MAX_BOTS_PER_USER", "3"))
+
+DEFAULT_HOST = "deko-team.aternos.me"
+DEFAULT_PORT = 26569
+DEFAULT_NICK = "MindStudioAFK"
+DEFAULT_VERSION = "1.21.11"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("mindstudio")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # token URL ni loglarda ko'rsatmaslik uchun
+
+# ============================================================================
+# 2. MA'LUMOTLAR BAZASI (SQLite)
+# ============================================================================
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS users(
+    tg_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+    banned INTEGER DEFAULT 0, created_at REAL);
+CREATE TABLE IF NOT EXISTS bots(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+    host TEXT NOT NULL, port INTEGER NOT NULL, nick TEXT NOT NULL, version TEXT NOT NULL,
+    status TEXT DEFAULT 'stopped', walk INTEGER DEFAULT 1, jump INTEGER DEFAULT 1,
+    speed REAL DEFAULT 1.0, move_interval REAL DEFAULT 8.0,
+    created_at REAL, last_connected REAL,
+    UNIQUE(owner_id, host, port, nick));
+CREATE TABLE IF NOT EXISTS history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, event TEXT, detail TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS logs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, owner_id INTEGER,
+    ts REAL, level TEXT, msg TEXT);
+CREATE INDEX IF NOT EXISTS idx_logs_bot ON logs(bot_id, id);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+"""
 
 
-def load_settings():
-    try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f: d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except FileNotFoundError: return {}
-    except (OSError, ValueError) as e: print("[OGOHLANTIRISH] settings.json o'qilmadi:", e, flush=True); return {}
+class DB:
+    def __init__(self, path: str):
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+
+    def execute(self, sql, args=()):
+        with self.lock:
+            cur = self.conn.execute(sql, args)
+            self.conn.commit()
+            return cur.lastrowid
+
+    def all(self, sql, args=()):
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def one(self, sql, args=()):
+        rows = self.all(sql, args)
+        return rows[0] if rows else None
 
 
-SET = load_settings()
-_a, _p = SET.get("auth") if isinstance(SET.get("auth"), dict) else {}, SET.get("selfPing") if isinstance(SET.get("selfPing"), dict) else {}
-AUTH_PW = (os.environ.get("AUTH_PASSWORD") or str(_a.get("password") or "")) if _a.get("enabled", True) else ""   # avto /register /login paroli
-PING_URL = os.environ.get("SELF_PING_URL") or str(_p.get("url") or "") or os.environ.get("RENDER_EXTERNAL_URL") or ""
-PING_EVERY = max(60, int(_p.get("intervalSeconds") or 600)) if _p.get("enabled", True) else 0
-# ===== SHU YERGA O'Z SERVERINGIZ MANZILINI YOZING (yoki Render'da SERVER_HOST / SERVER_PORT o'zgaruvchilarini qo'ying) =====
-SERVER_HOST = os.environ.get("SERVER_HOST") or str(SET.get("host") or "") or "deko-team.aternos.me"   # server manzili
-SERVER_PORT = int(os.environ.get("SERVER_PORT") or SET.get("port") or 26569)    # Aternos porti
-# ==========================================================================================================
-PASSWORD = os.environ.get("DASHBOARD_PASSWORD")
-if not PASSWORD:
-    PASSWORD = secrets.token_urlsafe(10)
-    print(f"[OGOHLANTIRISH] DASHBOARD_PASSWORD o'rnatilmagan. Vaqtinchalik parol: {PASSWORD}", flush=True)
-
-app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
-app.config.update(SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
-                  SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-                  SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")))
-socketio = SocketIO(app, async_mode="threading")
-
-# ----------------------------------------------------------------- Protokol (Java 1.8.9 - 26.3, protokol 47 - 777)
-PROTO = 765
-PK_POSROT, PK_ROT_KA = 0x18, 0x15          # serverbound (play): pos+rot, keep alive
-CB_KICK, CB_KA, CB_LOGIN, CB_POS, CB_SYS, CB_CHAT = 0x1B, 0x24, 0x29, 0x3E, 0x6C, 0x37
+db: DB | None = None
 
 
-class ProtocolError(Exception): pass
-class Kicked(Exception): pass
-class Fatal(Exception): pass
+def init_db(path: str):
+    global db
+    db = DB(path)
+    return db
 
 
-def vi(n):
+def get_setting(key, default=None):
+    r = db.one("SELECT value FROM settings WHERE key=?", (key,))
+    return r["value"] if r else default
+
+
+def set_setting(key, value):
+    db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, str(value)))
+
+
+def upsert_user(tg_id, username, first_name):
+    db.execute(
+        "INSERT INTO users(tg_id,username,first_name,created_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(tg_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
+        (tg_id, username or "", first_name or "", time.time()))
+
+
+def is_banned(tg_id):
+    r = db.one("SELECT banned FROM users WHERE tg_id=?", (tg_id,))
+    return bool(r and r["banned"]) and tg_id != ADMIN_ID
+
+
+def get_bot(bot_id):
+    return db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+
+
+def list_bots(owner_id=None):
+    if owner_id is None:
+        return db.all("SELECT * FROM bots ORDER BY id")
+    return db.all("SELECT * FROM bots WHERE owner_id=? ORDER BY id", (owner_id,))
+
+
+def count_bots(owner_id):
+    return db.one("SELECT COUNT(*) AS c FROM bots WHERE owner_id=?", (owner_id,))["c"]
+
+
+def create_bot(owner_id, host, port, nick, version):
+    return db.execute(
+        "INSERT INTO bots(owner_id,host,port,nick,version,created_at) VALUES(?,?,?,?,?,?)",
+        (owner_id, host, port, nick, version, time.time()))
+
+
+def update_bot(bot_id, **fields):
+    allowed = {"status", "walk", "jump", "speed", "move_interval", "last_connected"}
+    items = [(k, v) for k, v in fields.items() if k in allowed]
+    if not items:
+        return
+    sql = "UPDATE bots SET " + ",".join(f"{k}=?" for k, _ in items) + " WHERE id=?"
+    db.execute(sql, [v for _, v in items] + [bot_id])
+
+
+def delete_bot(bot_id):
+    db.execute("DELETE FROM logs WHERE bot_id=?", (bot_id,))
+    db.execute("DELETE FROM history WHERE bot_id=?", (bot_id,))
+    db.execute("DELETE FROM bots WHERE id=?", (bot_id,))
+
+
+# ============================================================================
+# 3. JONLI HODISALAR (SSE) VA LOG TIZIMI
+# ============================================================================
+class Hub:
+    def __init__(self):
+        self.subs = set()
+        self.lock = threading.Lock()
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=500)
+        with self.lock:
+            self.subs.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.subs.discard(q)
+
+    def publish(self, ev):
+        with self.lock:
+            subs = list(self.subs)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                pass
+
+
+hub = Hub()
+
+
+def log_event(bot_id, msg, level="info"):
+    """Logni bazaga yozadi va veb-panel/Telegram uchun tarqatadi."""
+    bot = get_bot(bot_id)
+    owner = bot["owner_id"] if bot else 0
+    ts = time.time()
+    db.execute("INSERT INTO logs(bot_id,owner_id,ts,level,msg) VALUES(?,?,?,?,?)",
+               (bot_id, owner, ts, level, msg))
+    db.execute("DELETE FROM logs WHERE bot_id=? AND id NOT IN "
+               "(SELECT id FROM logs WHERE bot_id=? ORDER BY id DESC LIMIT 500)", (bot_id, bot_id))
+    hub.publish({"type": "log", "bot_id": bot_id, "ts": ts, "level": level, "msg": msg,
+                 "nick": bot["nick"] if bot else "?"})
+
+
+def set_status(bot_id, status):
+    if not get_bot(bot_id):
+        return
+    update_bot(bot_id, status=status)
+    hub.publish({"type": "status", "bot_id": bot_id, "status": status})
+
+
+def add_history(bot_id, event, detail=""):
+    db.execute("INSERT INTO history(bot_id,event,detail,ts) VALUES(?,?,?,?)", (bot_id, event, detail, time.time()))
+
+
+def get_logs(bot_id, limit=200):
+    rows = db.all("SELECT ts,level,msg FROM logs WHERE bot_id=? ORDER BY id DESC LIMIT ?", (bot_id, limit))
+    return list(reversed(rows))
+
+
+# ============================================================================
+# 4. MINECRAFT JAVA PROTOKOLI (o'zimizning minimal mijoz)
+# ============================================================================
+# Python uchun 1.21.x ni to'liq qo'llaydigan tayyor kutubxona yo'q, shuning uchun
+# bu yerda real Java protokol mijozi yozilgan. Server holatini so'rash (ping) barcha
+# versiyalarda ishlaydi. O'yinga kirish (login+play) faqat quyidagi PROTO jadvalidagi
+# versiyalar uchun mavjud. Jadvalda yo'q versiyalar uchun bot UYDIRMA ULANISH
+# KO'RSATMAYDI, balki ogohlantirish beradi.
+MAX_PACKET = 8 * 1024 * 1024
+
+VERSIONS = {
+    "1.16.5": 754, "1.17": 755, "1.17.1": 756, "1.18": 757, "1.18.1": 757, "1.18.2": 758,
+    "1.19": 759, "1.19.1": 760, "1.19.2": 760, "1.19.3": 761, "1.19.4": 762,
+    "1.20": 763, "1.20.1": 763, "1.20.2": 764, "1.20.3": 765, "1.20.4": 765,
+    "1.20.5": 766, "1.20.6": 766, "1.21": 767, "1.21.1": 767,
+}
+_CFG_764 = dict(disc=0x01, finish=0x02, ka=0x03, ping=0x04, packs=None,
+                fin_sb=0x02, ka_sb=0x03, pong_sb=0x04, packs_sb=None)
+_CFG_767 = dict(disc=0x02, finish=0x03, ka=0x04, ping=0x05, packs=0x0E,
+                fin_sb=0x03, ka_sb=0x04, pong_sb=0x05, packs_sb=0x07)
+# ka_sb/pos/posrot - serverga yuboriladigan; ka_cb/disc/poslook/join - serverdan keladigan paketlar.
+PROTO = {
+    754: dict(ka_sb=0x10, pos=0x12, posrot=0x13, ka_cb=0x1F, disc=0x19, poslook=0x34, join=0x24),
+    757: dict(ka_sb=0x0F, pos=0x11, posrot=0x12, ka_cb=0x21, disc=0x1A, poslook=0x38, join=0x26),
+    758: dict(ka_sb=0x0F, pos=0x11, posrot=0x12, ka_cb=0x21, disc=0x1A, poslook=0x38, join=0x26),
+    760: dict(ka_sb=0x11, pos=0x13, posrot=0x14, ka_cb=0x1E, disc=0x19, poslook=0x39, join=0x25),
+    763: dict(ka_sb=0x12, pos=0x14, posrot=0x15, ka_cb=0x23, disc=0x1A, poslook=0x3C, join=0x28),
+    765: dict(ka_sb=0x15, pos=0x17, posrot=0x18, ka_cb=0x24, disc=0x1D, poslook=0x3E, join=0x29, cfg=_CFG_764),
+    767: dict(ka_sb=0x18, pos=0x1A, posrot=0x1B, ka_cb=0x26, disc=0x1D, poslook=0x40, join=0x2B, cfg=_CFG_767),
+}
+SUPPORTED_VERSIONS = [v for v, p in VERSIONS.items() if p in PROTO]
+
+
+class MCError(Exception):
+    pass
+
+
+class Kicked(MCError):
+    pass
+
+
+def write_varint(n: int) -> bytes:
     n &= 0xFFFFFFFF
     out = bytearray()
     while True:
         b = n & 0x7F
         n >>= 7
-        if n: out.append(b | 0x80)
+        if n:
+            out.append(b | 0x80)
         else:
             out.append(b)
             return bytes(out)
 
 
-def vs(s):
-    b = s.encode()
-    return vi(len(b)) + b
+def write_string(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return write_varint(len(b)) + b
 
 
-class Buf:
-    def __init__(s, d): s.d, s.p = d, 0
-    def take(s, n):
-        if n < 0 or s.p + n > len(s.d): raise ProtocolError("paket kesilgan")
-        r = s.d[s.p:s.p + n]; s.p += n
-        return r
-    def varint(s):
-        r = 0
-        for i in range(5):
-            b = s.take(1)[0]; r |= (b & 0x7F) << (7 * i)
-            if not b & 0x80: return r if r < 2 ** 31 else r - 2 ** 32
-        raise ProtocolError("varint juda uzun")
-    def string(s): return s.take(s.varint()).decode("utf-8", "replace")
-    def unpack(s, f): return struct.unpack(">" + f, s.take(struct.calcsize(">" + f)))
+def read_varint(data: bytes, off: int = 0):
+    result = shift = 0
+    while True:
+        if off >= len(data):
+            raise MCError("Paket to'liq emas")
+        b = data[off]
+        off += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            break
+        shift += 7
+        if shift > 35:
+            raise MCError("VarInt juda uzun")
+    if result & 0x80000000:
+        result -= 1 << 32
+    return result, off
 
 
-def flat(c):
-    if isinstance(c, str): return c
-    if isinstance(c, list): return "".join(flat(x) for x in c)
-    if isinstance(c, dict):
-        return flat(c.get("text") or c.get("translate") or "") + "".join(flat(x) for x in c.get("extra", []))
-    return str(c)
+def read_string(data: bytes, off: int = 0):
+    n, off = read_varint(data, off)
+    return data[off:off + n].decode("utf-8", "replace"), off + n
 
 
-def nbt_val(b, t):
-    if t == 1: return b.take(1)[0]
-    if t == 2: return b.unpack("h")[0]
-    if t == 3: return b.unpack("i")[0]
-    if t == 4: return b.unpack("q")[0]
-    if t == 5: return b.unpack("f")[0]
-    if t == 6: return b.unpack("d")[0]
-    if t == 7: b.take(b.unpack("i")[0]); return None
-    if t == 8: return b.take(b.unpack("H")[0]).decode("utf-8", "replace")
-    if t == 9:
-        et = b.take(1)[0]; n = b.unpack("i")[0]
-        return [nbt_val(b, et) for _ in range(max(n, 0))]
-    if t == 10:
-        d = {}
-        while True:
-            tt = b.take(1)[0]
-            if tt == 0: return d
-            k = b.take(b.unpack("H")[0]).decode("utf-8", "replace")
-            d[k] = nbt_val(b, tt)
-    if t in (11, 12): b.take((4 if t == 11 else 8) * max(b.unpack("i")[0], 0)); return None
-    raise ProtocolError("noma'lum NBT turi")
-
-
-def nbt_text(b): return flat(nbt_val(b, b.take(1)[0]))
-
-
-def offline_uuid(n):
-    h = bytearray(hashlib.md5(("OfflinePlayer:" + n).encode()).digest())
-    h[6] = (h[6] & 0x0F) | 0x30; h[8] = (h[8] & 0x3F) | 0x80
+def offline_uuid(name: str) -> uuid.UUID:
+    h = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode()).digest())
+    h[6] = (h[6] & 0x0F) | 0x30
+    h[8] = (h[8] & 0x3F) | 0x80
     return uuid.UUID(bytes=bytes(h))
 
 
-class McConn:
-    def __init__(s, sock): s.sock, s.thr, s.lock = sock, -1, threading.Lock()
-    def send(s, pid, payload=b""):
-        d = vi(pid) + payload
-        if s.thr >= 0: d = (vi(len(d)) + zlib.compress(d)) if len(d) >= s.thr else vi(0) + d
-        with s.lock: s.sock.sendall(vi(len(d)) + d)
-    def _read(s, n):
-        b = bytearray()
-        while len(b) < n:
-            c = s.sock.recv(n - len(b))
-            if not c: raise ConnectionError("Server ulanishni yopdi")
-            b += c
-        return bytes(b)
-    def recv(s):
-        n, r = 0, 0
+def login_start_payload(proto: int, name: str) -> bytes:
+    p = write_string(name)
+    if proto >= 764:
+        p += offline_uuid(name).bytes
+    elif proto >= 761:
+        p += b"\x01" + offline_uuid(name).bytes
+    elif proto >= 759:
+        p += b"\x00\x00"  # imzo ma'lumoti yo'q, UUID yo'q
+    return p
+
+
+def chat_text(j) -> str:
+    if isinstance(j, str):
+        return j
+    if isinstance(j, list):
+        return "".join(chat_text(x) for x in j)
+    if isinstance(j, dict):
+        s = str(j.get("text", "")) or str(j.get("translate", ""))
+        return s + chat_text(j.get("extra", []))
+    return str(j)
+
+
+def reason_text(data: bytes, json_form: bool) -> str:
+    if json_form:
+        try:
+            s, _ = read_string(data, 0)
+            return chat_text(json.loads(s)) or s
+        except Exception:
+            pass
+    runs = [r.decode("ascii", "ignore") for r in re.findall(rb"[ -~]{3,}", data)]
+    runs = [r for r in runs if r not in ("text", "translate", "extra", "color")]
+    return " ".join(runs)[:300] or "sabab ko'rsatilmadi"
+
+
+class Conn:
+    def __init__(self, sock):
+        self.sock = sock
+        self.threshold = -1
+        self.wlock = threading.Lock()
+
+    def _exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("Server ulanishni yopdi")
+            buf += chunk
+        return bytes(buf)
+
+    def _varint(self):
+        result = 0
         for i in range(5):
-            x = s._read(1)[0]; r |= (x & 0x7F) << (7 * i)
-            if not x & 0x80: break
-        else: raise ProtocolError("noto'g'ri paket uzunligi")
-        if r > 8 * 1024 * 1024: raise ProtocolError("paket juda katta")
-        d = s._read(r)
-        if s.thr >= 0:
-            b = Buf(d); dl = b.varint(); d = d[b.p:]
-            if dl:
-                if dl > 16 * 1024 * 1024: raise ProtocolError("siqilgan paket juda katta")
-                d = zlib.decompress(d)
-        b = Buf(d)
-        return b.varint(), b
+            b = self._exact(1)[0]
+            result |= (b & 0x7F) << (7 * i)
+            if not b & 0x80:
+                return result
+        raise MCError("VarInt juda uzun")
 
+    def send(self, pid: int, payload: bytes = b""):
+        data = write_varint(pid) + payload
+        if self.threshold >= 0:
+            if len(data) >= self.threshold:
+                data = write_varint(len(data)) + zlib.compress(data)
+            else:
+                data = write_varint(0) + data
+        with self.wlock:
+            self.sock.sendall(write_varint(len(data)) + data)
 
-HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+    def recv(self):
+        length = self._varint()
+        if length <= 0 or length > MAX_PACKET:
+            raise MCError("Noto'g'ri paket uzunligi")
+        raw = self._exact(length)
+        if self.threshold >= 0:
+            dlen, off = read_varint(raw, 0)
+            if dlen:
+                raw = zlib.decompressobj().decompress(raw[off:], MAX_PACKET)
+            else:
+                raw = raw[off:]
+        pid, off = read_varint(raw, 0)
+        return pid, raw[off:]
 
-
-def resolve(host):
-    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    for *_, sa in infos:
-        ip = ipaddress.ip_address(sa[0])
-        if not ALLOW_PRIVATE and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                                  or ip.is_multicast or ip.is_unspecified):
-            raise Fatal("Ichki yoki maxsus tarmoq manzillariga ulanish taqiqlangan")
-    return infos[0][4][0]
-
-
-# ----------------------------------------------------------------- Bot
-def ping_info(ip, host, port):
-    with socket.create_connection((ip, port), timeout=6) as sk:
-        sk.settimeout(6); c = McConn(sk)
-        c.send(0, vi(-1) + vs(host) + struct.pack(">H", port) + vi(1)); c.send(0)
-        _, b = c.recv(); j = json.loads(b.string())
-    v, pl = j.get("version", {}), j.get("players", {})
-    md = re.sub("§.", "", flat(j.get("description", ""))).replace("\n", " ").strip()
-    return v.get("name", "?"), v.get("protocol"), md, pl.get("online"), pl.get("max")
-
-
-RAW = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/master/data/"
-CACHE, PLOCK, PMEM = os.environ.get("PROTO_CACHE", "proto_cache"), threading.Lock(), {}
-# Ma'lumotlar bazasida hali yo'q yangi versiyalar uchun zaxira jadval (versiya nomi -> protokol raqami)
-EXTRA = {"26.3": 777, "26.2": 776, "26.1.2": 775, "26.1.1": 775, "26.1": 775}
-
-
-def fetch_json(rel):
-    fp, old = os.path.join(CACHE, rel.replace("/", "_")), None
-    try:
-        with open(fp, encoding="utf-8") as f: old = json.load(f)
-        if time.time() - os.path.getmtime(fp) < 86400: return old      # kesh 24 soat yangi turadi
-    except (OSError, ValueError): pass
-    try:
-        with urllib.request.urlopen(RAW + rel, timeout=25) as r: raw = r.read(8_000_000)
-        d = json.loads(raw)
-    except (OSError, ValueError):
-        if old is not None: return old                                  # internet yo'q bo'lsa eski keshdan foydalanamiz
-        raise
-    try:
-        os.makedirs(CACHE, exist_ok=True)
-        with open(fp, "w", encoding="utf-8") as f: f.write(raw.decode("utf-8"))
-    except OSError: pass
-    return d
-
-
-class Proto:
-    def __init__(s, n):
-        s.n, s.out, s.inn, s.approx = n, {}, {}, False
-        vs_, dp = fetch_json("pc/common/protocolVersions.json"), fetch_json("dataPaths.json")["pc"]
-        have = {}
-        for e in vs_:
-            k = e.get("minecraftVersion")
-            if e.get("releaseType", "release") == "release" and k in dp and "protocol" in dp[k]: have.setdefault(e.get("version"), k)
-        key = have.get(n)
-        if not key:
-            lower = [v for v in have if isinstance(v, int) and v < n]
-            if not lower: raise Fatal(f"Protokol {n} uchun ma'lumot topilmadi (bu versiya hali bazada yo'q bo'lishi mumkin)")
-            key, s.approx = have[max(lower)], True      # eng yaqin eski versiya jadvali (yangi versiya bazada yo'q)
-        s.name, pj = key, fetch_json(dp[key]["protocol"] + "/protocol.json")
-        for st in ("login", "configuration", "play"):
-            for dr in ("toServer", "toClient"):
-                try: m = pj[st][dr]["types"]["packet"][1][0]["type"][1]["mappings"]
-                except (KeyError, IndexError, TypeError): continue
-                if dr == "toServer": s.out[st] = {v: int(k, 16) for k, v in m.items()}
-                else: s.inn[st] = {int(k, 16): v for k, v in m.items()}
-        if "play" not in s.out or "play" not in s.inn: raise Fatal(f"{key} uchun paket jadvali to'liq emas")
-
-
-def get_proto(n):
-    with PLOCK:
-        if n not in PMEM:
-            try: PMEM[n] = Proto(n)
-            except (OSError, ValueError, KeyError) as e:
-                raise Fatal(f"Protokol ma'lumotlarini yuklab bo'lmadi ({e}). Internet kerak (GitHub: PrismarineJS/minecraft-data)")
-        return PMEM[n]
-
-
-def proto_of(ver):
-    for e in fetch_json("pc/common/protocolVersions.json"):
-        if e.get("minecraftVersion") == ver: return e["version"]
-    if ver in EXTRA: return EXTRA[ver]
-    raise Fatal(f"Versiya {ver} ma'lumotlar bazasida topilmadi. 'avto' ni tanlang yoki boshqa versiya yozing")
-
-
-def txt(b, n): return nbt_text(b) if n >= 765 else flat(json.loads(b.string()))
-
-
-def chat_text(nm, b, n):
-    if nm == "player_chat":
-        if n < 761: raise ValueError("qo'llanmaydi")
-        b.take(16); b.varint()
-        if b.take(1)[0]: b.take(256)
-        return b.string()
-    return flat(json.loads(b.string())) if nm == "chat" else txt(b, n)
-
-
-def explain(t):
-    l = t.lower()
-    if any(k in l for k in ("outdated", "incompatible", "unsupported")):
-        return "Server versiyasi bot bilan mos emas (bot 1.8.9 - 26.3 oralig'ini qo'llaydi). Panelda versiyani 'avto' qiling yoki serverning aniq versiyasini yozing."
-    if "whitelist" in l or "white-list" in l: return "Bot oq ro'yxatda yo'q. Serverda `/whitelist add <bot_nomi>` yozing."
-    if "banned" in l: return "Bot serverda bloklangan (ban)."
-    return None
-
-
-LOGS = deque(maxlen=500)
-BOTS, BLOCK = {}, threading.Lock()
-UZ = {"forward": "oldinga", "backward": "orqaga", "left": "chapga", "right": "o'ngga",
-      "jump": "sakrash", "look": "atrofga qarash"}
-ACTS, MODES, STEP = list(UZ), ("none", "pattern", "random", "coords", "human"), 0.2
-
-
-class Bot:
-    def __init__(s, bid, cfg):
-        s.id, s.cfg, s.status, s.pos, s.attempt = bid, cfg, "offline", None, 0
-        s.stop_ev, s.thread, s.conn, s.lock = threading.Event(), None, None, threading.Lock()
-        s.gy, s.cancel, s.since, s.P = 0.0, False, None, None
-        s.auth_t, s.hint_n, s.last_n = {}, None, None
-
-    def log(s, msg, lvl="info"):
-        e = {"t": time.strftime("%H:%M:%S"), "bot": s.cfg["name"], "lvl": lvl, "msg": msg}
-        LOGS.append(e); socketio.emit("log", e)
-
-    def auth(s, t):
-        """Server /register yoki /login so'rasa, settings.json dagi parol bilan avtomatik javob beradi."""
-        if not AUTH_PW: return
-        l, now = t.lower(), time.time()
-        k = "login" if "/login" in l else "register" if "/register" in l else None
-        if not k or now - s.auth_t.get(k, 0) < 4: return
-        s.auth_t[k] = now
+    def close(self):
         try:
-            if k == "login": s.say(f"/login {AUTH_PW}", "Avtomatik kirish (/login) yuborildi")
-            else: s.say(f"/register {AUTH_PW} {AUTH_PW}", "Avtomatik ro'yxatdan o'tish (/register) yuborildi")
-        except ValueError: pass
-
-    def pack(s, nm, rest, state, N):
-        """Server resurs-paket yuborsa, yuklamasdan 'qabul qilindi / yuklandi' deb javob beramiz (majburiy paketda kick bo'lmasligi uchun)."""
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
-            if nm == "add_resource_pack": pre = rest[:16]
-            elif N < 107: bb = Buf(rest); bb.string(); pre = vs(bb.string())
-            else: pre = b""
-        except ProtocolError: return
-        for r in (3, 0): s.sb("resource_pack_receive", pre + vi(r), state)
-
-    def set_status(s, st):
-        if st == "online" and s.status != "online": s.since = time.time()
-        s.status = st; socketio.emit("state", snapshot())
-
-    def start(s):
-        with s.lock:
-            if s.thread and s.thread.is_alive(): return False
-            s.stop_ev = threading.Event(); s.attempt = 0
-            s.thread = threading.Thread(target=s.run, args=(s.stop_ev,), daemon=True)
-            s.thread.start(); return True
-
-    def drop(s):
-        c = s.conn
-        if c:
-            try: c.sock.shutdown(socket.SHUT_RDWR)
-            except OSError: pass
-            try: c.sock.close()
-            except OSError: pass
-
-    def stop(s): s.stop_ev.set(); s.drop()
-
-    def restart(s):
-        s.stop()
-        if s.thread: s.thread.join(8)
-        s.start()
-
-    def run(s, ev):
-        s.log("Bot ishga tushirildi")
-        while not ev.is_set():
-            s.set_status("connecting" if s.attempt == 0 else "reconnecting")
-            try: s.session(ev)
-            except Kicked as e:
-                s.log(f"Serverdan chiqarildi: {e}", "err"); h = explain(str(e))
-                if h:
-                    s.log(h, "err"); v = re.search(r"\b(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)\b", str(e)); pn = None
-                    if v and s.cfg["version"] == "auto":
-                        try: pn = proto_of(v.group(1))
-                        except Exception: pn = None
-                    if pn and pn != s.last_n:       # server o'z versiyasini aytdi: shu bilan darrov qayta ulanamiz
-                        s.hint_n = pn; s.log(f"Server versiyasi {v.group(1)} (protokol {pn}) deb aniqlandi, shu bilan qayta uriniladi", "warn"); continue
-                    break
-            except Fatal as e: s.log(str(e), "err"); break
-            except socket.timeout: s.log("Server javob bermadi (vaqt tugadi). Server o'chiq, manzil/port noto'g'ri yoki versiya mos emas bo'lishi mumkin", "err")
-            except OSError as e:
-                if not ev.is_set(): s.log(f"Ulanish xatosi: {e}", "err")
-            except (ProtocolError, zlib.error, struct.error, ValueError, RecursionError) as e:
-                s.log(f"Protokol xatosi: {e}", "err")
-            except Exception as e:
-                s.log(f"Kutilmagan xato: {e!r}", "err")
-            finally:
-                s.drop(); s.conn = None; s.pos = None
-            if ev.is_set(): break
-            r = s.cfg["reconnect"]
-            if not r["enabled"]: s.log("Avtomatik qayta ulanish o'chirilgan"); break
-            if s.attempt >= r["max"]: s.log(f"Qayta ulanish limiti ({r['max']}) tugadi, bot to'xtatildi", "err"); break
-            s.attempt += 1; s.set_status("reconnecting")
-            s.log(f"{r['delay']} soniyadan so'ng qayta ulanish ({s.attempt}/{r['max']})", "warn")
-            if ev.wait(r["delay"]): break
-        s.set_status("offline"); s.log("Bot to'xtadi")
-
-    def sb(s, name, payload=b"", state="play"):
-        c, P = s.conn, s.P
-        i = P.out.get(state, {}).get(name) if P else None
-        if c and i is not None: c.send(i, payload)
-
-    def session(s, ev):
-        host, port, name, want = s.cfg["host"], s.cfg["port"], s.cfg["name"], s.cfg["version"]
-        ip = resolve(host)
-        s.log(f"{host}:{port} manziliga ulanilmoqda...")
-        pr, md, vn = None, "", ""
-        for i in range(3):
-            try:
-                n, pr, md, on, mx = ping_info(ip, host, port); vn = str(n or "")
-                s.log(f"Server: {n} (protokol {pr}), o'yinchilar {on}/{mx}. Xabar: {md[:70]}"); break
-            except Exception as e:
-                if i == 2: s.log(f"Server holatini olib bo'lmadi: {e}", "warn")
-                elif ev.wait(2): return
-        if host.endswith("aternos.me") and any(k in (md + " " + vn).lower() for k in ("offline", "starting", "loading", "queue", "preparing", "saving", "stopping")):
-            raise ConnectionError("Aternos serveri hali tayyor emas (o'chiq yoki yonmoqda). Serverni Aternos saytidan yoqing")
-        if want == "auto":
-            N = s.hint_n or (pr if isinstance(pr, int) and pr >= 47 else None)
-            if N is None: raise ConnectionError("Server versiyasi aniqlanmadi (server hali yonayotgan bo'lishi mumkin). Qayta uriniladi; doim chiqsa, panelda versiyani qo'lda yozing (masalan 1.20.4)")
-        else: N = proto_of(want)
-        if N < 47: raise Fatal("Versiya juda eski (eng past: 1.8.9)")
-        s.last_n = N
-        P = s.P = get_proto(N)
-        s.log(f"Ulanish protokoli: Minecraft {P.name} (protokol {N})")
-        if P.approx:
-            s.log(f"Diqqat: protokol {N} uchun aniq jadval bazada yo'q, eng yaqin eski jadval ({P.name}) ishlatilmoqda. Paket raqamlari mos kelmasa, bot uzilishi mumkin", "warn")
-        sock = socket.create_connection((ip, port), timeout=10)
-        sock.settimeout(30); sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        c = McConn(sock); s.conn = c
-        if ev.is_set(): return
-        c.send(0, vi(N) + vs(host) + struct.pack(">H", port) + vi(2))
-        u = offline_uuid(name).bytes
-        c.send(0, vs(name) + (b"" if N < 759 else b"\0\1" + u if N < 761 else b"\1" + u if N < 764 else u))
-        s.log("TCP ulandi, kirish so'rovi yuborildi. Server javobi kutilmoqda...")
-        state, alive, loaded = "login", threading.Event(), False
-
-        def play():
-            sock.settimeout(60); s.set_status("online"); s.log("Serverga kirdi (o'yin bosqichi)", "ok")
-            threading.Thread(target=s.mover, args=(c, ev, alive), daemon=True).start()
-        try:
-            while not ev.is_set():
-                pid, b = c.recv()
-                rest = b.d[b.p:]
-                if state == "login":
-                    if pid == 0: raise Kicked(flat(json.loads(b.string())))
-                    if pid == 1: raise Fatal("Server onlayn rejimda (litsenziyali akkaunt talab qiladi). Aternos'da Cracked yoqing (bot faqat oflayn rejimni qo'llaydi).")
-                    if pid == 3: c.thr = b.varint()
-                    elif pid == 4: c.send(2, vi(b.varint()) + b"\x00")
-                    elif pid == 2:
-                        s.log("Server kirishni qabul qildi", "ok")
-                        if N >= 764: c.send(3); state = "configuration"
-                        else: state = "play"; play()
-                    continue
-                nm = P.inn.get(state, {}).get(pid)
-                if state == "configuration":
-                    if nm == "disconnect": raise Kicked(txt(b, N))
-                    elif nm == "keep_alive": s.sb("keep_alive", rest, state)
-                    elif nm == "ping": s.sb("pong", rest, state)
-                    elif nm == "select_known_packs": s.sb("select_known_packs", vi(0), state)
-                    elif nm == "code_of_conduct": s.sb("accept_code_of_conduct", b"", state)
-                    elif nm in ("add_resource_pack", "resource_pack_send"): s.pack(nm, rest, state, N)
-                    elif nm == "finish_configuration": s.sb("finish_configuration", b"", state); state = "play"; play()
-                elif nm in ("kick_disconnect", "disconnect"): raise Kicked(txt(b, N))
-                elif nm == "keep_alive": s.sb("keep_alive", rest)
-                elif nm == "ping": s.sb("pong", rest)
-                elif nm in ("add_resource_pack", "resource_pack_send"): s.pack(nm, rest, "play", N)
-                elif nm == "login": s.log("O'yin dunyosiga qo'shildi", "ok")
-                elif nm == "position":
-                    if N >= 768:
-                        tid = b.varint(); x, y, z = b.unpack("ddd"); b.take(24); yaw, pit = b.unpack("ff"); fl = b.unpack("i")[0]
-                    else:
-                        x, y, z, yaw, pit, fl = b.unpack("dddffB"); tid = b.varint() if N >= 107 else None
-                    o = s.pos or dict(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0)
-                    s.pos = dict(x=x + (o["x"] if fl & 1 else 0), y=y + (o["y"] if fl & 2 else 0),
-                                 z=z + (o["z"] if fl & 4 else 0), yaw=yaw + (o["yaw"] if fl & 8 else 0),
-                                 pitch=pit + (o["pitch"] if fl & 16 else 0))
-                    s.gy, s.cancel = s.pos["y"], True
-                    if tid is not None: s.sb("teleport_confirm", vi(tid))
-                    if N >= 770 and not loaded: loaded = True; s.sb("player_loaded")
-                elif nm in ("system_chat", "chat", "player_chat"):
-                    try: t = chat_text(nm, b, N); s.log("Chat: " + t, "chat")
-                    except Exception: t = ""
-                    if t: s.auth(t)
-        finally:
-            alive.set()
-
-    def say(s, text, quiet=None):
-        N = s.P.n if s.P else 0
-        if s.status != "online" or not s.conn: raise ValueError("Bot serverda emas")
-        text = re.sub(r"[\x00-\x1f\x7f§]", "", text).strip()[:100 if N < 315 else 256]
-        if not text: raise ValueError("Xabar bo'sh")
-        ts = int(time.time() * 1000)
-        if N < 759: s.sb("chat", vs(text))
-        elif N < 761:
-            cmd = text.startswith("/")
-            s.sb("chat_command" if cmd else "chat_message", vs(text[1:] if cmd else text) + struct.pack(">qq", ts, 0) + vi(0) + b"\0"
-                 + (vi(0) + b"\0" if N >= 760 else b""))
-        elif text.startswith("/"):
-            s.sb("chat_command", vs(text[1:]) if N >= 766 else vs(text[1:]) + struct.pack(">qq", ts, 0) + vi(0) + vi(0) + b"\0\0\0")
-        else:
-            s.sb("chat_message", vs(text) + struct.pack(">qqB", ts, 0, 0) + vi(0) + b"\0\0\0" + (b"\0" if N >= 770 else b""))
-        s.log(quiet or ("Yozdi: " + text), "chat")
-
-    def mover(s, c, ev, alive):
-        mv, tick, seq, nxt, walk, jv, arrived = s.cfg["move"], 0, 0, time.time() + 3, None, None, False
-        ch, cnext, cseq = s.cfg["chat"], time.time() + random.uniform(8, 15), 0
-        hnext, hwalk, tyaw, tpit = 0, 0, None, 0
-        try:
-            while not (ev.is_set() or alive.is_set()):
-                time.sleep(0.05); tick += 1
-                p = s.pos
-                if not p: continue
-                if s.cancel: walk, jv, s.cancel = None, None, False
-                now, moved = time.time(), False
-                if ch["enabled"] and ch["messages"] and now >= cnext and s.status == "online":
-                    cnext = now + ch["interval"] * random.uniform(0.8, 1.2)
-                    ms = ch["messages"]; m = random.choice(ms) if ch["random"] else ms[cseq % len(ms)]; cseq += 1
-                    try: s.say(m)
-                    except ValueError: pass
-                if mv["mode"] == "coords" and not arrived:
-                    dx, dz = mv["x"] - p["x"], mv["z"] - p["z"]; d = math.hypot(dx, dz)
-                    if d < 0.5: arrived = True; s.log("Belgilangan koordinataga yetib keldi", "ok")
-                    else:
-                        p["yaw"] = math.degrees(math.atan2(-dx, dz))
-                        walk = (dx / d, dz / d, now + 0.1)
-                        if tick % 100 == 0: s.log(f"Koordinataga yurilmoqda, qoldi: {d:.1f} blok")
-                elif mv["mode"] == "human":
-                    if tyaw is None: tyaw, tpit = p["yaw"], p["pitch"]
-                    if now >= hnext:
-                        r = random.random(); tyaw = p["yaw"] + random.uniform(-120, 120); tpit = random.uniform(-20, 25)
-                        if r < 0.6: hwalk = now + random.uniform(1.5, 5); hnext = hwalk + random.uniform(0.5, 3)
-                        else: hnext = now + random.uniform(1, 4)
-                        if r > 0.85 and jv is None: jv = 0.42
-                    dy, dp = (tyaw - p["yaw"] + 180) % 360 - 180, tpit - p["pitch"]
-                    if abs(dy) > 0.1 or abs(dp) > 0.1:
-                        p["yaw"] += max(-5, min(5, dy)); p["pitch"] += max(-2, min(2, dp)); moved = True
-                    if now < hwalk:
-                        r2 = math.radians(p["yaw"]); walk = (-math.sin(r2), math.cos(r2), now + 0.1)
-                        if jv is None and random.random() < 0.012: jv = 0.42
-                elif mv["mode"] in ("pattern", "random") and mv["actions"] and now >= nxt:
-                    nxt = now + mv["interval"]
-                    act = random.choice(mv["actions"]) if mv["mode"] == "random" else mv["actions"][seq % len(mv["actions"])]
-                    seq += 1
-                    r = math.radians(p["yaw"]); fx, fz, rx, rz = -math.sin(r), math.cos(r), -math.cos(r), -math.sin(r)
-                    D = {"forward": (fx, fz), "backward": (-fx, -fz), "left": (-rx, -rz), "right": (rx, rz)}
-                    if act in D: walk = (*D[act], now + 1.0)
-                    elif act == "jump" and jv is None: jv = 0.42
-                    elif act == "look":
-                        p["yaw"], p["pitch"], moved = random.uniform(-180, 180), random.uniform(-30, 30), True
-                    s.log(f"Harakat: {UZ[act]}")
-                if walk:
-                    if now < walk[2]: p["x"] += walk[0] * STEP; p["z"] += walk[1] * STEP; moved = True
-                    else: walk = None
-                if jv is not None:
-                    p["y"] += jv; jv = (jv - 0.08) * 0.98; moved = True
-                    if p["y"] <= s.gy: p["y"], jv = s.gy, None
-                if moved or tick % 20 == 0:
-                    s.sb("position_look", struct.pack(">dddffB", p["x"], p["y"], p["z"], p["yaw"], p["pitch"], 1 if jv is None else 0))
-                s.sb("tick_end")
+            self.sock.close()
         except OSError:
             pass
 
 
-def snapshot():
-    bs = [{"id": b.id, "cfg": b.cfg, "status": b.status, "attempt": b.attempt,
-           "up": int(time.time() - b.since) if b.status == "online" and b.since else None,
-           "pos": {k: round(v, 1) for k, v in b.pos.items()} if b.pos else None} for b in list(BOTS.values())]
-    return {"bots": bs, "total": len(bs), "online": sum(b["status"] == "online" for b in bs),
-            "offline": sum(b["status"] == "offline" for b in bs), "active": sum(b["status"] != "offline" for b in bs)}
-
-
-def num(v, lo, hi, msg, cast=float):
-    try: x = cast(v)
-    except (TypeError, ValueError): raise ValueError(msg)
-    if not lo <= x <= hi: raise ValueError(msg)
-    return x
-
-
-def clean(d):
-    if not isinstance(d, dict): raise ValueError("Noto'g'ri ma'lumot")
-    name = str(d.get("name", "")).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", name): raise ValueError("Bot nomi 3-16 belgi: lotin harflari, raqamlar va _")
-    host = str(d.get("host", "")).strip().lower()
-    if not HOST_RE.match(host): raise ValueError("Server manzili noto'g'ri")
-    if d.get("edition", "java") != "java": raise ValueError("Faqat Java nashri qo'llab-quvvatlanadi")
-    ver = str(d.get("version", "auto")).strip().lower()
-    ver = "auto" if ver in ("avto", "auto", "") else ver
-    if not re.fullmatch(r"auto|\d{1,2}(\.\d{1,2}){1,2}", ver): raise ValueError("Versiya noto'g'ri (masalan: avto, 1.8.9, 1.21.4, 26.3)")
-    if d.get("auth", "offline") != "offline": raise ValueError("Faqat oflayn autentifikatsiya qo'llab-quvvatlanadi")
-    m, r, ch = d.get("move") or {}, d.get("reconnect") or {}, d.get("chat") or {}
-    ms = ch.get("messages") if isinstance(ch.get("messages"), list) else []
-    ms = [x for x in (re.sub(r"[\x00-\x1f\x7f§]", "", str(x)).strip()[:100] for x in ms[:20]) if x]
-    acts = m.get("actions") if isinstance(m.get("actions"), list) else []
-    mode = m.get("mode", "none")
-    if mode not in MODES: raise ValueError("Harakat rejimi noto'g'ri")
-    return {"name": name, "host": host, "port": num(d.get("port", 25565), 1, 65535, "Port 1 dan 65535 gacha bo'lishi kerak", int),
-            "version": ver, "edition": "java", "auth": "offline",
-            "move": {"mode": mode, "actions": [a for a in ACTS if a in acts],
-                     "interval": num(m.get("interval", 5), 1, 3600, "Harakat oralig'i 1-3600 soniya", float),
-                     "x": num(m.get("x", 0), -3e7, 3e7, "X koordinata noto'g'ri"),
-                     "y": num(m.get("y", 64), -64, 320, "Y koordinata noto'g'ri"),
-                     "z": num(m.get("z", 0), -3e7, 3e7, "Z koordinata noto'g'ri")},
-            "chat": {"enabled": bool(ch.get("enabled", False)), "messages": ms, "random": bool(ch.get("random", True)),
-                     "interval": num(ch.get("interval", 60), 5, 3600, "Chat oralig'i 5-3600 soniya", float)},
-            "reconnect": {"enabled": bool(r.get("enabled", True)),
-                          "max": num(r.get("max", 5), 0, 20, "Urinishlar soni 0-20 oralig'ida", int),
-                          "delay": num(r.get("delay", 30), 5, 600, "Kutish vaqti 5-600 soniya", int)}}
-
-
-def persist():
-    with BLOCK:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump([{"id": b.id, "cfg": b.cfg} for b in BOTS.values()], f, ensure_ascii=False)
-        os.replace(tmp, DATA_FILE)
-
-
-def load():
+def server_status(host: str, port: int, timeout: float = 6.0) -> dict:
+    """Server List Ping: barcha Java versiyalarda ishlaydi."""
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    c = Conn(sock)
     try:
-        with open(DATA_FILE, encoding="utf-8") as f:
-            for e in json.load(f): BOTS[e["id"]] = Bot(e["id"], clean(e["cfg"]))
-    except FileNotFoundError: pass
-    except (ValueError, KeyError, OSError) as e: print("[OGOHLANTIRISH] bots.json o'qilmadi:", e, flush=True)
+        c.send(0x00, write_varint(765) + write_string(host) + struct.pack(">H", port) + write_varint(1))
+        c.send(0x00)
+        pid, data = c.recv()
+        if pid != 0x00:
+            raise MCError("Kutilmagan status javobi")
+        js, _ = read_string(data, 0)
+        info = json.loads(js)
+        t0 = time.time()
+        c.send(0x01, struct.pack(">q", int(t0 * 1000)))
+        try:
+            c.recv()
+            latency = int((time.time() - t0) * 1000)
+        except Exception:
+            latency = -1
+        players = info.get("players", {})
+        ver = info.get("version", {})
+        return {"version": ver.get("name", "?"), "protocol": ver.get("protocol", 0),
+                "online": players.get("online", 0), "max": players.get("max", 0),
+                "motd": chat_text(info.get("description", "")).strip()[:120], "latency": latency}
+    finally:
+        c.close()
 
 
-# ----------------------------------------------------------------- Socket.IO
-def authed(): return session.get("ok") is True
+def compat(version: str):
+    """(protokol, qo'llab-quvvatlanadimi, uzbekcha xabar)."""
+    if version == "auto":
+        return None, None, "Versiya serverdan avtomatik aniqlanadi."
+    proto = VERSIONS.get(version)
+    if proto in PROTO:
+        return proto, True, f"Versiya {version} (protokol {proto}) qo'llab-quvvatlanadi."
+    sup = ", ".join(SUPPORTED_VERSIONS)
+    if proto:
+        return proto, False, (f"⚠️ {version} versiyasi tanish, lekin bu botda uning paket jadvali yo'q, "
+                              f"shuning uchun o'yinga kirish ishlamaydi. Qo'llab-quvvatlanadi: {sup}.")
+    return None, False, (f"⚠️ {version} versiyasi qo'llab-quvvatlanmaydi (1.21.2 dan keyingi va 26.x "
+                         f"versiyalarda paket formati o'zgargan). Qo'llab-quvvatlanadi: {sup}. "
+                         f"Server holatini tekshirish baribir ishlaydi. Server ViaVersion ishlatsa, "
+                         f"qo'llab-quvvatlanadigan eng yaqin versiyani tanlashingiz mumkin.")
 
 
-def guard(f):
-    @functools.wraps(f)
-    def w(*a):
-        if not authed(): return {"ok": False, "msg": "Ruxsat yo'q. Qayta kiring."}
-        try: return f(*a)
-        except ValueError as e: return {"ok": False, "msg": str(e)}
-    return w
+class MCClient(threading.Thread):
+    MAX_RETRIES = 3
+    RETRY_DELAY = 20
+
+    def __init__(self, bot_id):
+        super().__init__(daemon=True, name=f"mc-{bot_id}")
+        self.bot_id = bot_id
+        self.stop_ev = threading.Event()
+        self.sess_ev = threading.Event()
+        self.paused = threading.Event()
+        self.conn = None
+        self.state = "idle"
+        self.pos = None
+        self.yaw = 0.0
+        self.pitch = 0.0
+        self.plock = threading.Lock()
+        self.connected_since = None
+        self.server_info = None
+        self.tbl = None
+        self.proto = None
+        self.was_online = False
+        self.mover = None
+
+    # ---- yordamchilar
+    def log(self, msg, level="info"):
+        log_event(self.bot_id, msg, level)
+
+    def stop(self):
+        self.stop_ev.set()
+        self.sess_ev.set()
+        c = self.conn
+        if c:
+            c.close()
+
+    def send(self, pid, payload=b""):
+        self.conn.send(pid, payload)
+
+    # ---- asosiy sikl
+    def run(self):
+        final = "stopped"
+        try:
+            if not get_bot(self.bot_id):
+                return
+            set_status(self.bot_id, "connecting")
+            self.log("Bot ishga tushdi")
+            retries = 0
+            while not self.stop_ev.is_set():
+                bot = get_bot(self.bot_id)
+                if not bot:
+                    return
+                self.was_online = False
+                self.sess_ev = threading.Event()
+                try:
+                    self._session(bot)
+                except Kicked as e:
+                    self.log(f"Serverdan uzildi: {e}", "warn")
+                    final = "disconnected"
+                    break
+                except MCError as e:
+                    if not self.stop_ev.is_set():
+                        self.log(f"Xatolik yuz berdi: {e}", "error")
+                        final = "error"
+                    break
+                except (OSError, EOFError) as e:
+                    if self.stop_ev.is_set():
+                        break
+                    self.log(f"Ulanish xatosi: {e}", "error")
+                finally:
+                    self._after_session()
+                if self.stop_ev.is_set():
+                    break
+                retries = 1 if self.was_online else retries + 1
+                if retries > self.MAX_RETRIES:
+                    self.log("Qayta ulanish urinishlari tugadi.", "error")
+                    final = "error"
+                    break
+                self.log(f"{self.RETRY_DELAY} soniyadan keyin qayta uriniladi ({retries}/{self.MAX_RETRIES})", "warn")
+                set_status(self.bot_id, "connecting")
+                if self.stop_ev.wait(self.RETRY_DELAY):
+                    break
+        except Exception:
+            logger.exception("MCClient ichki xatolik")
+            self.log("Kutilmagan ichki xatolik yuz berdi.", "error")
+            final = "error"
+        finally:
+            set_status(self.bot_id, "stopped" if self.stop_ev.is_set() else final)
+            if self.stop_ev.is_set():
+                self.log("Bot to'xtatildi")
+            elif final in ("error", "disconnected"):
+                bot = get_bot(self.bot_id)
+                if bot:
+                    notify_owner(bot["owner_id"], f"🔴 <b>{html.escape(bot['nick'])}</b> ulanishi tugadi "
+                                                  f"({'xatolik' if final == 'error' else 'serverdan uzildi'}). "
+                                                  f"Loglarni botlar panelidan ko'ring.")
+
+    def _after_session(self):
+        self.sess_ev.set()
+        c = self.conn
+        if c:
+            c.close()
+        if self.connected_since:
+            dur = int(time.time() - self.connected_since)
+            add_history(self.bot_id, "disconnected", f"{dur}s")
+            if not self.stop_ev.is_set():
+                self.log(f"Serverdan uzildi (ulanish davomiyligi {dur} soniya)", "warn")
+        self.connected_since = None
+        self.pos = None
+        self.state = "idle"
+
+    def _session(self, bot):
+        host, port, nick, ver = bot["host"], bot["port"], bot["nick"], bot["version"]
+        st = None
+        try:
+            st = server_status(host, port)
+            self.server_info = st
+            self.log(f"Server javob berdi: {st['version']} (protokol {st['protocol']}), "
+                     f"o'yinchilar {st['online']}/{st['max']}, {st['latency']} ms")
+        except Exception as e:
+            self.log(f"Server holati olinmadi ({e}). Server o'chiq yoki manzil noto'g'ri bo'lishi mumkin.", "warn")
+        if self.stop_ev.is_set():
+            return
+        if ver == "auto":
+            if not st:
+                raise OSError("Server javob bermadi, versiyani aniqlab bo'lmadi")
+            proto = st["protocol"]
+            if proto not in PROTO:
+                raise MCError(f"Server versiyasi ({st['version']}, protokol {proto}) qo'llab-quvvatlanmaydi. "
+                              f"Qo'llab-quvvatlanadi: {', '.join(SUPPORTED_VERSIONS)}")
+            self.log(f"Versiya avtomatik aniqlandi: {st['version']}")
+        else:
+            proto, ok, msg = compat(ver)
+            if not ok:
+                raise MCError(msg)
+            if st and st["protocol"] != proto:
+                self.log(f"Ogohlantirish: server protokoli {st['protocol']}, siz tanlagan {proto}. "
+                         f"ViaVersion bo'lmasa ulanish rad etiladi.", "warn")
+        self.proto = proto
+        self.tbl = PROTO[proto]
+        self.log("Serverga ulanmoqda")
+        sock = socket.create_connection((host, port), timeout=10)
+        sock.settimeout(40)
+        c = Conn(sock)
+        self.conn = c
+        if self.stop_ev.is_set():
+            return
+        c.send(0x00, write_varint(proto) + write_string(host) + struct.pack(">H", port) + write_varint(2))
+        c.send(0x00, login_start_payload(proto, nick))
+        self.state = "login"
+        while not self.stop_ev.is_set():
+            pid, data = c.recv()
+            self._handle(pid, data)
+
+    # ---- paketlarni qayta ishlash
+    def _handle(self, pid, data):
+        c, t = self.conn, self.tbl
+        if self.state == "login":
+            if pid == 0x00:
+                raise Kicked(reason_text(data, True))
+            if pid == 0x01:
+                raise MCError("Server online-mode (litsenziyali akkaunt) talab qilmoqda. Bu bot Microsoft "
+                              "parolini so'ramaydi va autentifikatsiyani aylanib o'tmaydi. Faqat online-mode "
+                              "o'chirilgan serverlarda ishlaydi.")
+            if pid == 0x03:
+                c.threshold, _ = read_varint(data, 0)
+            elif pid == 0x02:
+                self.log("Login qabul qilindi")
+                if self.proto >= 764:
+                    c.send(0x03)
+                    self.state = "config"
+                else:
+                    self.state = "play"
+        elif self.state == "config":
+            cfg = t["cfg"]
+            if pid == cfg["disc"]:
+                raise Kicked(reason_text(data, False))
+            if pid == cfg["ka"]:
+                c.send(cfg["ka_sb"], data[:8])
+            elif pid == cfg["ping"]:
+                c.send(cfg["pong_sb"], data[:4])
+            elif cfg["packs"] is not None and pid == cfg["packs"]:
+                c.send(cfg["packs_sb"], write_varint(0))
+            elif pid == cfg["finish"]:
+                c.send(cfg["fin_sb"])
+                self.state = "play"
+        elif self.state == "play":
+            if pid == t["ka_cb"]:
+                c.send(t["ka_sb"], data[:8])
+            elif pid == t["disc"]:
+                raise Kicked(reason_text(data, self.proto < 765))
+            elif pid == t["join"]:
+                self._on_join()
+            elif pid == t["poslook"]:
+                self._on_poslook(data)
+
+    def _on_join(self):
+        if self.was_online:
+            return
+        self.was_online = True
+        self.connected_since = time.time()
+        bot = get_bot(self.bot_id)
+        update_bot(self.bot_id, last_connected=self.connected_since)
+        set_status(self.bot_id, "online")
+        add_history(self.bot_id, "connected")
+        self.log("Serverga ulandi")
+        if bot:
+            notify_owner(bot["owner_id"], f"🟢 <b>{html.escape(bot['nick'])}</b> serverga ulandi "
+                                          f"({html.escape(bot['host'])}:{bot['port']}).")
+        self.mover = threading.Thread(target=self._move_loop, args=(self.sess_ev,), daemon=True,
+                                      name=f"move-{self.bot_id}")
+        self.mover.start()
+
+    def _on_poslook(self, d):
+        x, y, z = struct.unpack_from(">ddd", d, 0)
+        yaw, pitch = struct.unpack_from(">ff", d, 24)
+        flags = d[32]
+        tid, _ = read_varint(d, 33)
+        with self.plock:
+            first = self.pos is None
+            ox, oy, oz = self.pos or (0.0, 0.0, 0.0)
+            nx = ox + x if flags & 0x01 else x
+            ny = oy + y if flags & 0x02 else y
+            nz = oz + z if flags & 0x04 else z
+            self.yaw = self.yaw + yaw if flags & 0x08 else yaw
+            self.pitch = self.pitch + pitch if flags & 0x10 else pitch
+            self.pos = (nx, ny, nz)
+            yw, pt = self.yaw, self.pitch
+        self.send(0x00, write_varint(tid))  # teleport confirm
+        self.send(self.tbl["posrot"], struct.pack(">dddffB", nx, ny, nz, yw, pt, 1))
+        if first:
+            self.log(f"Koordinatalar: X={nx:.1f} Y={ny:.1f} Z={nz:.1f}")
+
+    # ---- harakat tizimi
+    def _move_loop(self, sess_ev):
+        try:
+            while not (self.stop_ev.is_set() or sess_ev.is_set()):
+                cfg = get_bot(self.bot_id)
+                if not cfg:
+                    return
+                base = max(2.0, float(cfg["move_interval"]))
+                if sess_ev.wait(random.uniform(base * 0.6, base * 1.4)) or self.stop_ev.is_set():
+                    return
+                if self.paused.is_set() or self.pos is None or self.state != "play":
+                    continue
+                if cfg["walk"]:
+                    self._walk(cfg, sess_ev)
+                if cfg["jump"] and random.random() < 0.6 and not self.paused.is_set():
+                    self._jump(sess_ev)
+        except (OSError, AttributeError):
+            pass  # ulanish yopilgan, asosiy sikl hal qiladi
+
+    def _step(self, dx, dy, dz, yaw=None):
+        with self.plock:
+            if self.pos is None:
+                return False
+            x, y, z = self.pos
+            self.pos = (x + dx, y + dy, z + dz)
+            if yaw is not None:
+                self.yaw = yaw
+            nx, ny, nz = self.pos
+            yw, pt = self.yaw, self.pitch
+        self.send(self.tbl["posrot"], struct.pack(">dddffB", nx, ny, nz, yw, pt, 1 if dy == 0 else 0))
+        return True
+
+    def _walk(self, cfg, sess_ev):
+        speed = min(1.5, max(0.2, float(cfg["speed"])))
+        yaw = random.uniform(-180, 180)  # tasodifiy burilish
+        self.log("Harakat boshlandi")
+        step = 0.2158 * speed
+        rad = math.radians(yaw)
+        for _ in range(random.randint(8, 20)):
+            if self.paused.is_set() or sess_ev.is_set() or self.stop_ev.is_set():
+                return
+            if not self._step(-math.sin(rad) * step, 0.0, math.cos(rad) * step, yaw):
+                return
+            time.sleep(0.05)
+
+    def _jump(self, sess_ev):
+        prev = 0.0
+        for h in (0.42, 0.7532, 1.0013, 1.1661, 1.2492, 1.1661, 1.0013, 0.7532, 0.42, 0.0):
+            if sess_ev.is_set() or self.stop_ev.is_set():
+                return
+            if not self._step(0.0, h - prev, 0.0):
+                return
+            prev = h
+            time.sleep(0.05)
+        # yerga qo'nish: onGround=1 bilan tasdiqlash
+        self._step(0.0, 0.0, 0.0)
+        self.log("Sakrash amalga oshirildi")
 
 
-@socketio.on("connect")
-def on_connect():
-    if not authed(): return False
-    emit("state", snapshot()); emit("logs", list(LOGS))
+# ============================================================================
+# 5. BOT MENEJERI
+# ============================================================================
+class Manager:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.clients: dict[int, MCClient] = {}
+
+    def _alive(self, bot_id):
+        c = self.clients.get(bot_id)
+        return c if c and c.is_alive() else None
+
+    def is_running(self, bot_id):
+        with self.lock:
+            return self._alive(bot_id) is not None
+
+    def start(self, bot_id):
+        with self.lock:
+            if self._alive(bot_id):
+                return False, "Bot allaqachon ishlayapti."
+            if not get_bot(bot_id):
+                return False, "Bot topilmadi."
+            c = MCClient(bot_id)
+            self.clients[bot_id] = c
+            c.start()
+            return True, "Bot ishga tushirildi."
+
+    def stop(self, bot_id):
+        with self.lock:
+            c = self._alive(bot_id)
+        if not c:
+            set_status(bot_id, "stopped")
+            return False, "Bot ishlamayapti."
+        c.stop()
+        c.join(6)
+        return True, "Bot to'xtatildi."
+
+    def restart(self, bot_id):
+        self.stop(bot_id)
+        return self.start(bot_id)
+
+    def set_paused(self, bot_id, paused):
+        with self.lock:
+            c = self._alive(bot_id)
+        if not c:
+            return False
+        c.paused.set() if paused else c.paused.clear()
+        return True
+
+    def info(self, bot_id):
+        with self.lock:
+            c = self._alive(bot_id)
+        if not c:
+            return {"running": False, "pos": None, "connected_since": None, "paused": False, "server": None}
+        pos = c.pos
+        return {"running": True, "pos": list(pos) if pos else None, "connected_since": c.connected_since,
+                "paused": c.paused.is_set(), "server": c.server_info}
+
+    def stop_all(self):
+        with self.lock:
+            ids = [i for i, c in self.clients.items() if c.is_alive()]
+        for i in ids:
+            self.stop(i)
+        return len(ids)
 
 
-@socketio.on("save_bot")
-@guard
-def save_bot(d):
-    cfg, bid = clean(d), (d or {}).get("id")
-    for o in BOTS.values():
-        if o.id != bid and (o.cfg["name"], o.cfg["host"], o.cfg["port"]) == (cfg["name"], cfg["host"], cfg["port"]):
-            raise ValueError("Bunday bot allaqachon mavjud")
-    if bid in BOTS:
-        BOTS[bid].cfg = cfg; msg = "Saqlandi. Ishlayotgan bot keyingi ishga tushirishda yangi sozlamani oladi"
+manager = Manager()
+
+# ============================================================================
+# 6. TEKSHIRUV (validation)
+# ============================================================================
+HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9._\-]*[A-Za-z0-9])?$")
+NICK_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+VER_RE = re.compile(r"^\d{1,2}(\.\d{1,2}){1,2}$")
+
+
+def validate_bot_input(host, port, nick, version):
+    host = str(host or "").strip()
+    nick = str(nick or "").strip()
+    version = str(version or "").strip().lower()
+    if not HOST_RE.match(host):
+        return None, "Server IP/manzili noto'g'ri. Masalan: deko-team.aternos.me"
+    try:
+        port = int(str(port).strip())
+    except (TypeError, ValueError):
+        return None, "Port raqam bo'lishi kerak."
+    if not 1 <= port <= 65535:
+        return None, "Port 1 dan 65535 gacha bo'lishi kerak."
+    if not NICK_RE.match(nick):
+        return None, "Nik 3-16 ta belgi bo'lishi va faqat harf, raqam yoki _ dan iborat bo'lishi kerak."
+    if version != "auto" and not VER_RE.match(version):
+        return None, "Versiya noto'g'ri. Masalan: 1.20.4 yoki auto"
+    return {"host": host, "port": port, "nick": nick, "version": version}, None
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec))
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}s {m}d {s}s" if h else (f"{m}d {s}s" if m else f"{s}s")
+
+
+STATUS_UZ = {"stopped": "⚪ To'xtatilgan", "connecting": "🟡 Ulanmoqda", "online": "🟢 Ulangan",
+             "error": "🔴 Xatolik", "disconnected": "🟠 Uzilgan"}
+
+# ============================================================================
+# 7. TELEGRAM BOT (asosiy boshqaruv markazi)
+# ============================================================================
+TG = {"app": None, "loop": None}
+
+
+def notify_owner(owner_id, text):
+    app_, loop = TG["app"], TG["loop"]
+    if not app_ or not loop or not owner_id:
+        return
+    try:
+        fut = asyncio.run_coroutine_threadsafe(app_.bot.send_message(owner_id, text, parse_mode="HTML"), loop)
+        fut.add_done_callback(lambda f: f.exception())
+    except Exception:
+        pass
+
+
+B_NEW, B_MY, B_SET = "🤖 AFK BOT YARATISH", "📊 MENING BOTLARIM", "⚙️ SOZLAMALAR"
+B_HELP, B_ABOUT, B_ADMIN = "📖 QO'LLANMA", "ℹ️ LOYIHA HAQIDA", "👑 ADMIN PANEL"
+B_CANCEL, B_OK = "❌ Bekor qilish", "✅ Tasdiqlash"
+MENU_BUTTONS = [B_NEW, B_MY, B_SET, B_HELP, B_ABOUT, B_ADMIN]
+S_IP, S_PORT, S_NICK, S_VER, S_CONF = range(5)
+BC_TEXT = 10
+esc = html.escape
+
+
+def main_menu(uid):
+    rows = [[B_NEW], [B_MY, B_SET], [B_HELP, B_ABOUT]]
+    if uid == ADMIN_ID:
+        rows.append([B_ADMIN])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def can_access(uid, bot):
+    return bool(bot) and (bot["owner_id"] == uid or uid == ADMIN_ID)
+
+
+def _btn(text, data):
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def bot_panel(bot):
+    info = manager.info(bot["id"])
+    bid = bot["id"]
+    up = f"\n⏱ Ulanish davomiyligi: {fmt_dur(time.time() - info['connected_since'])}" if info["connected_since"] else ""
+    text = (f"🤖 <b>{esc(bot['nick'])}</b>\n"
+            f"🌐 Server: <code>{esc(bot['host'])}:{bot['port']}</code>\n"
+            f"🎮 Versiya: {esc(bot['version'])}\n"
+            f"📶 Holat: {STATUS_UZ.get(bot['status'], bot['status'])}{up}\n"
+            f"🚶 Yurish: {'yoqilgan' if bot['walk'] else 'o‘chirilgan'} | "
+            f"🦘 Sakrash: {'yoqilgan' if bot['jump'] else 'o‘chirilgan'}"
+            f"{' | ⏸ Pauza' if info['paused'] else ''}")
+    kb = [
+        [_btn("🟢 Bot holati", f"act:status:{bid}")],
+        [_btn("▶️ Botni ishga tushirish", f"act:start:{bid}"), _btn("⏹ Botni to'xtatish", f"act:stop:{bid}")],
+        [_btn("🔄 Qayta ulash", f"act:restart:{bid}"),
+         _btn(f"🚶 Avtomatik yurish {'✅' if bot['walk'] else '❌'}", f"act:walk:{bid}")],
+        [_btn(f"🦘 Avtomatik sakrash {'✅' if bot['jump'] else '❌'}", f"act:jump:{bid}"),
+         _btn("▶️ Davom ettirish" if info["paused"] else "⏸ Harakatni to'xtatib turish", f"act:pause:{bid}")],
+        [_btn("📍 Koordinatalar", f"act:coords:{bid}"), _btn("📜 Jonli loglar", f"act:logs:{bid}")],
+        [_btn("⚙️ Harakat sozlamalari", f"act:set:{bid}"), _btn("🗑 Botni o'chirish", f"act:del:{bid}")],
+        [_btn("⬅️ Botlar ro'yxati", "act:list:0")],
+    ]
+    return text, InlineKeyboardMarkup(kb)
+
+
+def settings_panel(bot):
+    bid = bot["id"]
+    text = (f"⚙️ <b>{esc(bot['nick'])}</b> harakat sozlamalari\n\n"
+            f"⏱ Harakat oralig'i: <b>{bot['move_interval']:.0f} soniya</b>\n"
+            f"⚡ Harakat tezligi: <b>{bot['speed']:.1f}x</b>\n\n"
+            f"Katta tezlik serverning anti-cheat tizimini ishga tushirishi mumkin. "
+            f"Server qoidalariga rioya qiling.")
+    kb = [[_btn("⏱ −2s", f"act:int-:{bid}"), _btn("⏱ +2s", f"act:int+:{bid}")],
+          [_btn("⚡ −0.1", f"act:spd-:{bid}"), _btn("⚡ +0.1", f"act:spd+:{bid}")],
+          [_btn("⬅️ Panelga qaytish", f"act:open:{bid}")]]
+    return text, InlineKeyboardMarkup(kb)
+
+
+def bots_list_markup(uid):
+    bots = list_bots(uid)
+    rows = [[_btn(f"{STATUS_UZ.get(b['status'], '?').split()[0]} {b['nick']} — {b['host']}:{b['port']}",
+                  f"act:open:{b['id']}")] for b in bots]
+    return bots, InlineKeyboardMarkup(rows) if rows else None
+
+
+async def safe_edit(q, text, markup=None):
+    try:
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def tg_gate(update: Update, ctx):
+    """Foydalanuvchini ro'yxatga olish va bloklanganlarni to'xtatish."""
+    u = update.effective_user
+    if not u:
+        return
+    upsert_user(u.id, u.username, u.first_name)
+    if is_banned(u.id):
+        if update.effective_message:
+            await update.effective_message.reply_text("🚫 Siz bloklangansiz.")
+        raise ApplicationHandlerStop
+
+
+async def cmd_start(update: Update, ctx):
+    uid = update.effective_user.id
+    extra = "\n👑 Siz adminsiz: <b>ADMIN PANEL</b> tugmasi mavjud." if uid == ADMIN_ID else ""
+    await update.message.reply_text(
+        f"👋 Assalomu alaykum, <b>{esc(update.effective_user.first_name or '')}</b>!\n\n"
+        f"<b>{BRAND}-AFK-BOT</b> ga xush kelibsiz. Bu yerda Minecraft Java serveringiz uchun AFK bot "
+        f"yaratib, boshqarishingiz mumkin.{extra}\n\nQuyidagi menyudan tanlang 👇",
+        parse_mode="HTML", reply_markup=main_menu(uid))
+
+
+async def show_menu(update: Update, ctx):
+    await update.message.reply_text("Asosiy menyu 👇", reply_markup=main_menu(update.effective_user.id))
+
+
+# ---- bot yaratish suhbati
+async def nb_start(update: Update, ctx):
+    uid = update.effective_user.id
+    if uid != ADMIN_ID and count_bots(uid) >= MAX_BOTS_PER_USER:
+        await update.message.reply_text(f"Siz maksimal {MAX_BOTS_PER_USER} ta bot yaratishingiz mumkin. "
+                                        f"Keraksiz botni o'chiring.", reply_markup=main_menu(uid))
+        return ConversationHandler.END
+    ctx.user_data["nb"] = {}
+    await update.message.reply_text(
+        "🌐 <b>1/4</b> — Minecraft server IP yoki manzilini yuboring.\nMasalan: <code>deko-team.aternos.me</code>",
+        parse_mode="HTML", reply_markup=ReplyKeyboardMarkup([[DEFAULT_HOST], [B_CANCEL]], resize_keyboard=True))
+    return S_IP
+
+
+async def nb_ip(update: Update, ctx):
+    host = update.message.text.strip()
+    if not HOST_RE.match(host):
+        await update.message.reply_text("❌ Manzil noto'g'ri. Qaytadan yuboring.")
+        return S_IP
+    ctx.user_data["nb"]["host"] = host
+    await update.message.reply_text("🔌 <b>2/4</b> — Server portini yuboring (odatda 25565).", parse_mode="HTML",
+                                    reply_markup=ReplyKeyboardMarkup([[str(DEFAULT_PORT), "25565"], [B_CANCEL]],
+                                                                     resize_keyboard=True))
+    return S_PORT
+
+
+async def nb_port(update: Update, ctx):
+    t = update.message.text.strip()
+    if not t.isdigit() or not 1 <= int(t) <= 65535:
+        await update.message.reply_text("❌ Port 1 dan 65535 gacha raqam bo'lishi kerak.")
+        return S_PORT
+    ctx.user_data["nb"]["port"] = int(t)
+    await update.message.reply_text("👤 <b>3/4</b> — Bot nikini yuboring (3-16 belgi: harf, raqam, _).",
+                                    parse_mode="HTML",
+                                    reply_markup=ReplyKeyboardMarkup([[DEFAULT_NICK], [B_CANCEL]], resize_keyboard=True))
+    return S_NICK
+
+
+async def nb_nick(update: Update, ctx):
+    t = update.message.text.strip()
+    if not NICK_RE.match(t):
+        await update.message.reply_text("❌ Nik 3-16 ta belgi bo'lib, faqat harf, raqam va _ dan iborat bo'lishi kerak.")
+        return S_NICK
+    ctx.user_data["nb"]["nick"] = t
+    vers = [SUPPORTED_VERSIONS[i:i + 3] for i in range(0, len(SUPPORTED_VERSIONS), 3)]
+    kb = [["auto", DEFAULT_VERSION]] + vers + [[B_CANCEL]]
+    await update.message.reply_text(
+        "🎮 <b>4/4</b> — Minecraft Java versiyasini tanlang yoki yozing.\n"
+        "<code>auto</code> — versiya serverdan avtomatik aniqlanadi.",
+        parse_mode="HTML", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
+    return S_VER
+
+
+async def nb_ver(update: Update, ctx):
+    t = update.message.text.strip().lower()
+    if t != "auto" and not VER_RE.match(t):
+        await update.message.reply_text("❌ Versiya noto'g'ri. Masalan: 1.20.4 yoki auto")
+        return S_VER
+    nb = ctx.user_data["nb"]
+    nb["version"] = t
+    _, ok, msg = compat(t)
+    warn = f"\n\n{esc(msg)}" if ok is False else ""
+    await update.message.reply_text(
+        f"📋 <b>Kiritilgan ma'lumotlar</b>\n\n🌐 Server: <code>{esc(nb['host'])}</code>\n🔌 Port: <code>{nb['port']}</code>\n"
+        f"👤 Nik: <code>{esc(nb['nick'])}</code>\n🎮 Versiya: <code>{esc(t)}</code>{warn}\n\nTasdiqlaysizmi?",
+        parse_mode="HTML", reply_markup=ReplyKeyboardMarkup([[B_OK], [B_CANCEL]], resize_keyboard=True))
+    return S_CONF
+
+
+async def nb_confirm(update: Update, ctx):
+    uid = update.effective_user.id
+    nb = ctx.user_data.pop("nb", None)
+    if not nb:
+        await update.message.reply_text("Ma'lumot topilmadi, qaytadan boshlang.", reply_markup=main_menu(uid))
+        return ConversationHandler.END
+    clean, err = validate_bot_input(nb["host"], nb["port"], nb["nick"], nb["version"])
+    if err:
+        await update.message.reply_text(f"❌ {err}", reply_markup=main_menu(uid))
+        return ConversationHandler.END
+    try:
+        bid = create_bot(uid, **clean)
+    except sqlite3.IntegrityError:
+        await update.message.reply_text("⚠️ Bunday bot allaqachon mavjud (server, port va nik bir xil).",
+                                        reply_markup=main_menu(uid))
+        return ConversationHandler.END
+    log_event(bid, "Bot sozlandi")
+    await update.message.reply_text("✅ Bot yaratildi! Endi uni ishga tushirishingiz mumkin.",
+                                    reply_markup=main_menu(uid))
+    text, markup = bot_panel(get_bot(bid))
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+    return ConversationHandler.END
+
+
+async def conv_cancel(update: Update, ctx):
+    ctx.user_data.pop("nb", None)
+    await update.message.reply_text("Bekor qilindi.", reply_markup=main_menu(update.effective_user.id))
+    return ConversationHandler.END
+
+
+# ---- menyu tugmalari
+async def my_bots(update: Update, ctx):
+    uid = update.effective_user.id
+    bots, markup = bots_list_markup(uid)
+    if not bots:
+        await update.message.reply_text("Sizda hali bot yo'q. «🤖 AFK BOT YARATISH» tugmasini bosing.")
+        return
+    await update.message.reply_text("📊 <b>Sizning botlaringiz:</b>", parse_mode="HTML", reply_markup=markup)
+
+
+async def settings_menu(update: Update, ctx):
+    uid = update.effective_user.id
+    bots = list_bots(uid)
+    if not bots:
+        await update.message.reply_text("⚙️ Sozlash uchun avval bot yarating.")
+        return
+    rows = [[_btn(f"⚙️ {b['nick']} — {b['host']}", f"act:set:{b['id']}")] for b in bots]
+    await update.message.reply_text("⚙️ <b>Sozlamalar</b>\nQaysi botning harakat sozlamalarini o'zgartirasiz?",
+                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def help_text(update: Update, ctx):
+    await update.message.reply_text(
+        "📖 <b>Qo'llanma</b>\n\n"
+        "1️⃣ «🤖 AFK BOT YARATISH» — server IP, port, nik va versiyani kiriting.\n"
+        "2️⃣ «📊 MENING BOTLARIM» — botni tanlang va ▶️ tugmasi bilan ishga tushiring.\n"
+        "3️⃣ Panel orqali holat, koordinata va loglarni ko'ring, yurish/sakrashni yoqing yoki o'chiring.\n\n"
+        "⚠️ <b>Muhim:</b>\n• Server yoqilgan bo'lishi kerak (bot serverni yoqmaydi).\n"
+        "• Bot faqat online-mode o'chirilgan (cracked ruxsat berilgan) serverlarga kira oladi; "
+        "Microsoft parolini so'ramaydi.\n"
+        f"• Qo'llab-quvvatlanadigan versiyalar: {esc(', '.join(SUPPORTED_VERSIONS))}.\n"
+        "• Server qoidalariga rioya qiling.", parse_mode="HTML")
+
+
+async def about_text(update: Update, ctx):
+    await update.message.reply_text(
+        f"ℹ️ <b>{BRAND}-AFK-BOT ULTRA</b>\n\nMinecraft Java AFK botlarini Telegram va veb-panel orqali "
+        f"boshqarish tizimi. Telegram va veb-panel bir xil ma'lumotlar bazasi va holatdan foydalanadi.\n\n"
+        f"Brend: {BRAND}", parse_mode="HTML")
+
+
+# ---- inline tugmalar (bot boshqaruvi)
+async def on_action(update: Update, ctx):
+    q = update.callback_query
+    uid = q.from_user.id
+    try:
+        _, action, sid = q.data.split(":", 2)
+        bid = int(sid)
+    except ValueError:
+        await q.answer()
+        return
+    if action == "list":
+        bots, markup = bots_list_markup(uid)
+        await q.answer()
+        await safe_edit(q, "📊 <b>Sizning botlaringiz:</b>" if bots else "Sizda hali bot yo'q.", markup)
+        return
+    bot = get_bot(bid)
+    if not can_access(uid, bot):
+        await q.answer("Bu bot sizga tegishli emas yoki topilmadi.", show_alert=True)
+        return
+
+    async def refresh(prefix_answer=None):
+        b = get_bot(bid)
+        if not b:
+            return
+        text, markup = bot_panel(b)
+        await safe_edit(q, text, markup)
+
+    if action == "open":
+        await q.answer()
+        await refresh()
+    elif action == "status":
+        info = manager.info(bid)
+        txt = f"{STATUS_UZ.get(bot['status'], bot['status'])}"
+        try:
+            st = await asyncio.to_thread(server_status, bot["host"], bot["port"])
+            txt += f"\nServer: {st['version']}, {st['online']}/{st['max']} o'yinchi, {st['latency']} ms"
+        except Exception:
+            txt += "\nServer javob bermadi (o'chiq bo'lishi mumkin)."
+        if info["connected_since"]:
+            txt += f"\nDavomiyligi: {fmt_dur(time.time() - info['connected_since'])}"
+        await q.answer(txt[:200], show_alert=True)
+        await refresh()
+    elif action in ("start", "restart"):
+        fn = manager.start if action == "start" else manager.restart
+        ok, msg = await asyncio.to_thread(fn, bid)
+        await q.answer(msg)
+        await asyncio.sleep(0.6)
+        await refresh()
+    elif action == "stop":
+        ok, msg = await asyncio.to_thread(manager.stop, bid)
+        await q.answer(msg)
+        await refresh()
+    elif action in ("walk", "jump"):
+        update_bot(bid, **{action: 0 if bot[action] else 1})
+        await q.answer("Sozlama yangilandi.")
+        await refresh()
+    elif action == "pause":
+        info = manager.info(bid)
+        if not info["running"]:
+            await q.answer("Bot ishlamayapti.", show_alert=True)
+        else:
+            manager.set_paused(bid, not info["paused"])
+            await q.answer("Harakat to'xtatib turildi." if not info["paused"] else "Harakat davom etmoqda.")
+            await refresh()
+    elif action == "coords":
+        pos = manager.info(bid)["pos"]
+        await q.answer(f"X={pos[0]:.1f}  Y={pos[1]:.1f}  Z={pos[2]:.1f}" if pos
+                       else "Koordinatalar hali mavjud emas (bot serverda emas).", show_alert=True)
+    elif action == "logs":
+        rows = get_logs(bid, 15)
+        body = "\n".join(f"[{time.strftime('%H:%M:%S', time.localtime(r['ts']))}] {r['msg']}" for r in rows) or "Loglar yo'q."
+        kb = InlineKeyboardMarkup([[_btn("🔄 Yangilash", f"act:logs:{bid}"), _btn("🧹 Tozalash", f"act:clr:{bid}")],
+                                   [_btn("⬅️ Panelga qaytish", f"act:open:{bid}")]])
+        await q.answer()
+        await safe_edit(q, f"📜 <b>{esc(bot['nick'])}</b> — oxirgi loglar\n<pre>{esc(body)[:3500]}</pre>", kb)
+    elif action == "clr":
+        db.execute("DELETE FROM logs WHERE bot_id=?", (bid,))
+        await q.answer("Loglar tozalandi.")
+        await safe_edit(q, "📜 Loglar tozalandi.",
+                        InlineKeyboardMarkup([[_btn("⬅️ Panelga qaytish", f"act:open:{bid}")]]))
+    elif action == "set":
+        await q.answer()
+        text, markup = settings_panel(bot)
+        await safe_edit(q, text, markup)
+    elif action in ("int+", "int-", "spd+", "spd-"):
+        if action.startswith("int"):
+            val = min(120.0, max(2.0, bot["move_interval"] + (2 if action == "int+" else -2)))
+            update_bot(bid, move_interval=val)
+        else:
+            val = round(min(1.5, max(0.2, bot["speed"] + (0.1 if action == "spd+" else -0.1))), 1)
+            update_bot(bid, speed=val)
+        await q.answer("Saqlandi.")
+        text, markup = settings_panel(get_bot(bid))
+        await safe_edit(q, text, markup)
+    elif action == "del":
+        await q.answer()
+        await safe_edit(q, f"🗑 <b>{esc(bot['nick'])}</b> botini o'chirishni tasdiqlaysizmi? Loglar ham o'chadi.",
+                        InlineKeyboardMarkup([[_btn("✅ Ha, o'chirish", f"act:delyes:{bid}"),
+                                               _btn("❌ Yo'q", f"act:open:{bid}")]]))
+    elif action == "delyes":
+        await asyncio.to_thread(manager.stop, bid)
+        delete_bot(bid)
+        await q.answer("Bot o'chirildi.")
+        await safe_edit(q, "🗑 Bot o'chirildi.")
     else:
-        if len(BOTS) >= 20: raise ValueError("Botlar soni 20 dan oshmasligi kerak")
-        bid = uuid.uuid4().hex[:8]; BOTS[bid] = Bot(bid, cfg); msg = "Bot qo'shildi"
-    persist(); socketio.emit("state", snapshot()); return {"ok": True, "msg": msg}
+        await q.answer()
 
 
-@socketio.on("delete_bot")
-@guard
-def delete_bot(bid):
-    b = BOTS.pop(bid, None)
-    if not b: raise ValueError("Bot topilmadi")
-    b.stop(); persist(); socketio.emit("state", snapshot()); return {"ok": True, "msg": "Bot o'chirildi"}
+# ---- admin panel
+def admin_markup():
+    return InlineKeyboardMarkup([
+        [_btn("📈 Statistika", "adm:stats"), _btn("👥 Foydalanuvchilar", "adm:users")],
+        [_btn("🤖 Barcha botlar", "adm:bots"), _btn("🖥 Server holati", "adm:ping")],
+        [_btn("⏹ Hammasini to'xtatish", "adm:stopall"), _btn("📢 Xabar yuborish", "adm:bc")],
+    ])
 
 
-@socketio.on("cmd")
-@guard
-def cmd(d):
-    b, c = BOTS.get((d or {}).get("id")), (d or {}).get("cmd")
-    if not b: raise ValueError("Bot topilmadi")
-    if c == "say": b.say(str(d.get("text", ""))); return {"ok": True, "msg": "Xabar yuborildi"}
-    if c == "start":
-        return {"ok": b.start(), "msg": "Bot ishga tushirildi" if b.status == "offline" else "Bot allaqachon ishlayapti"}
-    if b.status == "offline" and c != "reconnect": raise ValueError("Bot ulanmagan")
-    if c == "stop": b.stop(); return {"ok": True, "msg": "To'xtatilmoqda"}
-    if c == "disconnect": b.drop(); return {"ok": True, "msg": "Ulanish uzildi (qayta ulanish qoidasi amal qiladi)"}
-    if c == "reconnect": socketio.start_background_task(b.restart); return {"ok": True, "msg": "Qayta ulanmoqda"}
-    raise ValueError("Noma'lum buyruq")
+async def admin_panel(update: Update, ctx):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Bu bo'lim faqat admin uchun.")
+        return
+    await update.message.reply_text("👑 <b>ADMIN PANEL</b>", parse_mode="HTML", reply_markup=admin_markup())
 
 
-def ticker():
-    while True:
-        socketio.sleep(2); socketio.emit("state", snapshot())
+async def on_admin(update: Update, ctx):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("Faqat admin uchun.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    action = parts[1]
+    back = InlineKeyboardMarkup([[_btn("⬅️ Admin panel", "adm:home")]])
+    await q.answer()
+    if action == "home":
+        await safe_edit(q, "👑 <b>ADMIN PANEL</b>", admin_markup())
+    elif action == "stats":
+        users = db.one("SELECT COUNT(*) c FROM users")["c"]
+        bots = list_bots()
+        online = sum(1 for b in bots if manager.is_running(b["id"]) and b["status"] == "online")
+        await safe_edit(q, f"📈 <b>Statistika</b>\n\n👥 Foydalanuvchilar: {users}\n🤖 Jami botlar: {len(bots)}\n"
+                           f"🟢 Ulangan: {online}\n⚪ Ulanmagan: {len(bots) - online}", back)
+    elif action == "users":
+        rows = db.all("SELECT * FROM users ORDER BY created_at DESC LIMIT 20")
+        kb = []
+        for u in rows:
+            if u["tg_id"] == ADMIN_ID:
+                continue
+            label = f"{'✅ Blokdan chiqarish' if u['banned'] else '🚫 Bloklash'}: {u['first_name'] or u['tg_id']}"
+            kb.append([_btn(label[:60], f"adm:ban:{u['tg_id']}")])
+        kb.append([_btn("⬅️ Admin panel", "adm:home")])
+        await safe_edit(q, f"👥 <b>Foydalanuvchilar</b> (oxirgi {len(rows)} ta)", InlineKeyboardMarkup(kb))
+    elif action == "ban" and len(parts) == 3:
+        tid = int(parts[2])
+        if tid != ADMIN_ID:
+            u = db.one("SELECT banned FROM users WHERE tg_id=?", (tid,))
+            if u:
+                db.execute("UPDATE users SET banned=? WHERE tg_id=?", (0 if u["banned"] else 1, tid))
+                if not u["banned"]:
+                    for b in list_bots(tid):
+                        await asyncio.to_thread(manager.stop, b["id"])
+        q.data = "adm:users"
+        await on_admin(update, ctx)
+    elif action == "bots":
+        bots = list_bots()
+        kb = [[_btn(f"{STATUS_UZ.get(b['status'], '?').split()[0]} {b['nick']} ({b['owner_id']})", f"act:open:{b['id']}")]
+              for b in bots[:40]]
+        kb.append([_btn("⬅️ Admin panel", "adm:home")])
+        await safe_edit(q, f"🤖 <b>Barcha botlar</b> ({len(bots)} ta)", InlineKeyboardMarkup(kb))
+    elif action == "ping":
+        try:
+            st = await asyncio.to_thread(server_status, DEFAULT_HOST, DEFAULT_PORT)
+            txt = (f"🟢 <b>{DEFAULT_HOST}:{DEFAULT_PORT}</b>\nVersiya: {esc(st['version'])}\n"
+                   f"O'yinchilar: {st['online']}/{st['max']}\nPing: {st['latency']} ms\nMOTD: {esc(st['motd'])}")
+        except Exception as e:
+            txt = f"🔴 <b>{DEFAULT_HOST}:{DEFAULT_PORT}</b> javob bermadi.\n{esc(str(e))}"
+        await safe_edit(q, txt, back)
+    elif action == "stopall":
+        n = await asyncio.to_thread(manager.stop_all)
+        await safe_edit(q, f"⏹ {n} ta bot to'xtatildi.", back)
 
 
-def self_ping():
-    """Render bepul rejimida 15 daqiqa so'rovsiz qolsa uxlab qoladi, shuning uchun o'z manzilimizga vaqti-vaqti bilan so'rov yuboramiz."""
-    url = PING_URL.rstrip("/") + "/healthz"
-    if not url.startswith(("http://", "https://")): return
-    print(f"[SELF-PING] Har {PING_EVERY} soniyada: {url}", flush=True)
-    while True:
-        time.sleep(PING_EVERY)
-        try: urllib.request.urlopen(url, timeout=15).read(64)
-        except Exception as e: print("[SELF-PING] xato:", e, flush=True)
+async def bc_start(update: Update, ctx):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("Faqat admin uchun.", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    await q.message.reply_text("📢 Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing.\nBekor qilish: /cancel",
+                               reply_markup=ReplyKeyboardMarkup([[B_CANCEL]], resize_keyboard=True))
+    return BC_TEXT
 
 
-def shutdown():
-    for b in list(BOTS.values()): b.stop()
+async def bc_send(update: Update, ctx):
+    text = update.message.text
+    users = db.all("SELECT tg_id FROM users WHERE banned=0")
+    sent = 0
+    for u in users:
+        try:
+            await ctx.bot.send_message(u["tg_id"], f"📢 <b>{BRAND}</b>\n\n{esc(text)}", parse_mode="HTML")
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    await update.message.reply_text(f"✅ {sent}/{len(users)} ta foydalanuvchiga yuborildi.", reply_markup=main_menu(ADMIN_ID))
+    return ConversationHandler.END
 
 
-# ----------------------------------------------------------------- HTTP
-FAILS = {}
-LOGIN = """<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MindStudio AFK Boshqaruv - Kirish</title><style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 10%,#4a0610 0,#050505 55%);font-family:system-ui,Segoe UI,sans-serif;color:#eee}
-form{width:min(380px,92vw);padding:34px;border-radius:20px;background:rgba(28,28,32,.65);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);box-shadow:0 20px 60px #000a;animation:up .6s}
-@keyframes up{from{opacity:0;transform:translateY(20px)}}h1{margin:0 0 4px;font-size:22px}h1 b{color:#ef2b3d}p{margin:0 0 22px;color:#999;font-size:14px}
-input,button{width:100%;padding:13px;border-radius:12px;border:1px solid #333;background:#111;color:#fff;font-size:15px;margin-bottom:12px}
-button{background:linear-gradient(135deg,#e11d2e,#8f0f1c);border:0;font-weight:700;cursor:pointer}.e{color:#ff6b78;font-size:13px;margin-bottom:10px}</style></head>
-<body><form method="post"><h1>MindStudio <b>AFK</b> Boshqaruv</h1><p>Boshqaruv paneliga kirish uchun parolni kiriting</p>
-{% if err %}<div class="e">{{err}}</div>{% endif %}<input type="hidden" name="csrf" value="{{csrf}}">
-<input type="password" name="password" placeholder="Parol" autofocus required><button>KIRISH</button></form></body></html>"""
+async def tg_error(update, ctx):
+    logger.error("Telegram xatolik: %s", ctx.error)
+    try:
+        if isinstance(update, Update) and update.effective_message:
+            await update.effective_message.reply_text("⚠️ Kutilmagan xatolik yuz berdi. Keyinroq qayta urinib ko'ring.")
+    except Exception:
+        pass
+
+
+def build_application():
+    async def post_init(application):
+        TG["loop"] = asyncio.get_running_loop()
+        logger.info("Telegram bot ishga tushdi")
+
+    application = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
+    TG["app"] = application
+    application.add_handler(TypeHandler(Update, tg_gate), group=-1)
+
+    menu_filter = filters.Text(MENU_BUTTONS)
+    fallbacks = [CommandHandler("cancel", conv_cancel), MessageHandler(filters.Text([B_CANCEL]), conv_cancel),
+                 MessageHandler(menu_filter, conv_cancel)]
+    txt = filters.TEXT & ~filters.COMMAND & ~menu_filter & ~filters.Text([B_CANCEL])
+    application.add_handler(ConversationHandler(
+        entry_points=[MessageHandler(filters.Text([B_NEW]), nb_start), CommandHandler("newbot", nb_start)],
+        states={S_IP: [MessageHandler(txt, nb_ip)], S_PORT: [MessageHandler(txt, nb_port)],
+                S_NICK: [MessageHandler(txt, nb_nick)], S_VER: [MessageHandler(txt, nb_ver)],
+                S_CONF: [MessageHandler(filters.Text([B_OK]), nb_confirm)]},
+        fallbacks=fallbacks, name="newbot", persistent=False))
+    application.add_handler(ConversationHandler(
+        entry_points=[CallbackQueryHandler(bc_start, pattern=r"^adm:bc$")],
+        states={BC_TEXT: [MessageHandler(txt, bc_send)]}, fallbacks=fallbacks, name="broadcast", persistent=False))
+
+    application.add_handler(CommandHandler("start", cmd_start))
+    application.add_handler(CommandHandler("menu", show_menu))
+    application.add_handler(MessageHandler(filters.Text([B_MY]), my_bots))
+    application.add_handler(MessageHandler(filters.Text([B_SET]), settings_menu))
+    application.add_handler(MessageHandler(filters.Text([B_HELP]), help_text))
+    application.add_handler(MessageHandler(filters.Text([B_ABOUT]), about_text))
+    application.add_handler(MessageHandler(filters.Text([B_ADMIN]), admin_panel))
+    application.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:"))
+    application.add_handler(CallbackQueryHandler(on_admin, pattern=r"^adm:"))
+    application.add_error_handler(tg_error)
+    return application
+
+
+def run_telegram():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        application = build_application()
+        application.run_polling(stop_signals=None, close_loop=False, drop_pending_updates=True)
+    except Exception:
+        logger.exception("Telegram bot to'xtadi")
+
+
+# ============================================================================
+# 8. FLASK VEB-PANEL (API + xavfsizlik)
+# ============================================================================
+app = Flask(__name__)
+LOGIN_ATTEMPTS: dict[str, list] = {}
+LOGIN_LOCK = threading.Lock()
+
+
+def configure_app():
+    key = get_setting("secret_key")
+    if not key:
+        key = secrets.token_hex(32)
+        set_setting("secret_key", key)
+    app.secret_key = key
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                      SESSION_COOKIE_SECURE=COOKIE_SECURE, PERMANENT_SESSION_LIFETIME=12 * 3600,
+                      MAX_CONTENT_LENGTH=64 * 1024)
+
+
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+
+@app.before_request
+def _csrf_guard():
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf") or ""
+        if not sent or not secrets.compare_digest(sent, session.get("csrf", "")):
+            return jsonify(error="CSRF tekshiruvi muvaffaqiyatsiz. Sahifani yangilang."), 403
 
 
 @app.after_request
-def headers(r):
-    r.headers["X-Frame-Options"] = "DENY"; r.headers["X-Content-Type-Options"] = "nosniff"
-    r.headers["Content-Security-Policy"] = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
-                                            "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:")
-    return r
+def _headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Content-Security-Policy"] = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                                "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                                                "connect-src 'self'; frame-ancestors 'none'")
+    return resp
+
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*a, **kw):
+        if not session.get("auth"):
+            if request.path.startswith("/api/"):
+                return jsonify(error="Avtorizatsiya talab qilinadi."), 401
+            return redirect("/login")
+        return f(*a, **kw)
+    return wrapper
+
+
+@app.errorhandler(Exception)
+def _err(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify(error=e.description), e.code
+        return e
+    logger.exception("Veb xatolik")
+    return jsonify(error="Ichki xatolik yuz berdi."), 500
+
+
+def bot_view(b):
+    info = manager.info(b["id"])
+    status = b["status"]
+    if not info["running"] and status in ("online", "connecting"):
+        status = "stopped"
+    return {"id": b["id"], "owner_id": b["owner_id"], "nick": b["nick"], "host": b["host"], "port": b["port"],
+            "version": b["version"], "status": status, "connected_since": info["connected_since"],
+            "walk": bool(b["walk"]), "jump": bool(b["jump"]), "speed": b["speed"], "interval": b["move_interval"],
+            "paused": info["paused"], "pos": info["pos"], "running": info["running"],
+            "compat": compat(b["version"])[2]}
+
+
+def get_bot_or_404(bid):
+    b = get_bot(bid)
+    if not b:
+        abort(404, description="Bot topilmadi.")
+    return b
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    ip, err = request.remote_addr or "?", None
+    token = csrf_token()
+    error = ""
     if request.method == "POST":
-        n, t = FAILS.get(ip, (0, 0))
-        if n >= 5 and time.time() - t < 600: err = "Juda ko'p urinish. 10 daqiqadan so'ng qayta urinib ko'ring."
-        elif not hmac.compare_digest(request.form.get("csrf", ""), session.get("csrf", "x")): err = "Sessiya eskirgan. Qayta urinib ko'ring."
-        elif hmac.compare_digest(hashlib.sha256(request.form.get("password", "").encode()).digest(),
-                                 hashlib.sha256(PASSWORD.encode()).digest()):
-            FAILS.pop(ip, None); session.clear(); session["ok"] = True
+        ip = request.remote_addr or "?"
+        now = time.time()
+        with LOGIN_LOCK:
+            tries = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < 300]
+            LOGIN_ATTEMPTS[ip] = tries
+            blocked = len(tries) >= 5
+        if blocked:
+            error = "Juda ko'p urinish. 5 daqiqadan keyin qayta urinib ko'ring."
+        elif not DASHBOARD_PASSWORD:
+            error = "DASHBOARD_PASSWORD o'rnatilmagan. Server sozlamalarini tekshiring."
+        elif secrets.compare_digest(request.form.get("password", "").encode(), DASHBOARD_PASSWORD.encode()):
+            session.clear()
+            session["auth"] = True
+            session.permanent = True
+            csrf_token()
             return redirect("/")
-        else: FAILS[ip] = (n + 1, time.time()); err = "Parol noto'g'ri"
-    session["csrf"] = secrets.token_hex(16)
-    return render_template_string(LOGIN, err=err, csrf=session["csrf"])
+        else:
+            with LOGIN_LOCK:
+                LOGIN_ATTEMPTS[ip].append(now)
+            error = "Parol noto'g'ri."
+    return Response(LOGIN_HTML.replace("__CSRF__", token).replace("__ERROR__", html.escape(error)),
+                    mimetype="text/html")
 
 
-@app.route("/healthz")
-def healthz():
-    return "ok", 200, {"Content-Type": "text/plain"}
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
 
 
-@app.route("/logout")
-def logout(): session.clear(); return redirect("/login")
-
-
-@app.route("/")
+@app.get("/")
+@login_required
 def index():
-    return DASH.replace("__HOST__", SERVER_HOST).replace("__PORT__", str(SERVER_PORT)) if authed() else redirect("/login")
+    return Response(APP_HTML.replace("__CSRF__", csrf_token()).replace("__ADMIN__", str(ADMIN_ID))
+                    .replace("__VERSIONS__", json.dumps(SUPPORTED_VERSIONS))
+                    .replace("__DEFAULTS__", json.dumps({"host": DEFAULT_HOST, "port": DEFAULT_PORT,
+                                                         "nick": DEFAULT_NICK, "version": DEFAULT_VERSION})),
+                    mimetype="text/html")
 
 
-DASH = r"""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MindStudio AFK Boshqaruv</title><style>
-:root{--red:#e11d2e;--card:rgba(28,28,32,.62);--b:rgba(255,255,255,.08)}*{box-sizing:border-box}
-html{min-height:100%;background:radial-gradient(circle at 15% 0,#3d050d 0,transparent 45%),radial-gradient(circle at 90% 40%,#2a0509 0,transparent 40%),#050505;background-attachment:fixed}body{margin:0;color:#eee;font-family:system-ui,Segoe UI,Roboto,sans-serif}
-header{display:flex;justify-content:space-between;align-items:center;padding:16px 28px;border-bottom:1px solid var(--b);backdrop-filter:blur(14px);position:sticky;top:0;z-index:5;background:#050505cc}
-h1{font-size:20px;margin:0}h1 b{color:#ef2b3d}h2{font-size:15px;margin:0 0 14px;text-transform:uppercase;letter-spacing:.08em;color:#ff6b78}a{color:#aaa;text-decoration:none;font-size:14px}a:hover{color:#fff}
-main{max-width:1200px;margin:auto;padding:24px;display:grid;gap:20px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--b);border-radius:18px;padding:20px;backdrop-filter:blur(16px);animation:up .5s both;transition:.25s}.card:hover{border-color:#e11d2e66}
-@keyframes up{from{opacity:0;transform:translateY(14px)}}.stat span{color:#999;font-size:13px}.stat b{display:block;font-size:34px;margin-top:6px}.stat:nth-child(2) b{color:#4ade80}.stat:nth-child(3) b{color:#f87171}
-.cols{display:grid;grid-template-columns:1.2fr 1fr;gap:20px}@media(max-width:900px){.cols{grid-template-columns:1fr}}
-.bot{border:1px solid var(--b);border-radius:14px;padding:14px;margin-bottom:12px;background:#0006;animation:up .4s both}.bot h3{margin:0;font-size:16px}.muted{color:#888;font-size:13px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.badge{padding:3px 11px;border-radius:99px;font-size:12px;font-weight:700;background:#333}
-.online .badge{background:#14532d;color:#86efac;animation:pulse 2s infinite}.connecting .badge,.reconnecting .badge{background:#78350f;color:#fcd34d}.offline .badge{background:#3f1218;color:#fca5a5}
-@keyframes pulse{50%{box-shadow:0 0 0 6px #4ade8022}}.btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
-button{padding:8px 12px;border-radius:10px;border:1px solid #333;background:#16161a;color:#eee;font-weight:600;font-size:12px;cursor:pointer;transition:.2s}button:hover:not(:disabled){border-color:var(--red);transform:translateY(-1px)}button:disabled{opacity:.35;cursor:not-allowed}
-.pri{background:linear-gradient(135deg,#e11d2e,#8f0f1c);border:0}label{display:block;font-size:12px;color:#aaa;margin:10px 0 4px}
-input,select{width:100%;padding:10px;border-radius:10px;border:1px solid #333;background:#0c0c0e;color:#fff;font-size:14px}input:focus,select:focus{outline:0;border-color:var(--red)}
-.g2{display:grid;grid-template-columns:1fr 1fr;gap:10px}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.chk{display:flex;flex-wrap:wrap;gap:6px}.chk label{display:flex;gap:6px;align-items:center;margin:0;padding:6px 10px;border:1px solid #333;border-radius:99px;color:#ddd;font-size:12px}.chk input{width:auto}
-#con{height:260px;overflow:auto;background:#000a;border-radius:12px;padding:12px;font:12.5px/1.6 ui-monospace,Consolas,monospace}.err{color:#ff6b78}.warn{color:#fcd34d}.ok{color:#4ade80}.chat{color:#7dd3fc}
-#toast{position:fixed;right:20px;bottom:20px;padding:12px 18px;border-radius:12px;background:#16161a;border:1px solid var(--red);opacity:0;transform:translateY(10px);transition:.3s;z-index:9}#toast.s{opacity:1;transform:none}
-textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #333;background:#0c0c0e;color:#fff;font:14px system-ui;resize:vertical}
-#bg{position:fixed;inset:0;z-index:-1;width:100%;height:100%}h1 b{background:linear-gradient(90deg,#ef2b3d,#ff8a94,#ef2b3d);background-size:200%;-webkit-background-clip:text;color:transparent;animation:sh 4s linear infinite}
-@keyframes sh{to{background-position:200%}}.card{box-shadow:0 8px 30px #0008,inset 0 1px 0 #ffffff10}.stat b{text-shadow:0 0 22px currentColor}.bot{animation:none}.pri{box-shadow:0 0 18px #e11d2e55}
-.pill{display:flex;gap:8px;align-items:center;font-size:13px;color:#aaa}.dot{width:9px;height:9px;border-radius:50%;background:#f87171;box-shadow:0 0 10px #f87171;transition:.3s}.dot.on{background:#4ade80;box-shadow:0 0 10px #4ade80}
-.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}.tabs button.a{background:var(--red);border-color:var(--red)}#map{width:100%;height:230px;border-radius:12px;background:#000a;display:block}
-.card{position:relative;overflow:hidden}.card::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(280px circle at var(--mx,50%) var(--my,-60%),#e11d2e24,transparent 60%)}
-::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#4a0b13;border-radius:9px}.stat b{font-variant-numeric:tabular-nums}.bot:hover{border-color:#e11d2e55;background:#1a0709aa}
-#con[data-f=chat] div:not(.chat),#con[data-f=err] div:not(.err),#con[data-f=ok] div:not(.ok){display:none}
-</style></head><body><canvas id="bg"></canvas>
-<header><h1>MindStudio <b>AFK</b> Boshqaruv</h1><div class="row" style="gap:18px"><span class="pill"><i class="dot" id="cd"></i><span id="ct">Ulanmoqda</span></span><a href="/logout">Chiqish</a></div></header>
-<main>
-<section><h2>Umumiy ko'rinish</h2><div class="stats">
-<div class="card stat"><span>Jami botlar</span><b id="s1">0</b></div><div class="card stat"><span>Onlayn botlar</span><b id="s2">0</b></div>
-<div class="card stat"><span>Oflayn botlar</span><b id="s3">0</b></div><div class="card stat"><span>Faol seanslar</span><b id="s4">0</b></div></div></section>
-<div class="cols">
-<section class="card"><h2>Botlar va boshqaruv</h2><div id="list"></div></section>
-<section class="card"><h2>Bot sozlamalari</h2><input type="hidden" id="id">
-<label>Bot nomi (nik)</label><input id="name" maxlength="16" placeholder="MindBot01">
-<div class="g2"><div><label>Server manzili</label><input id="host" value="__HOST__" placeholder="play.misol.uz"></div><div><label>Server porti</label><input id="port" type="number" value="__PORT__"></div></div>
-<div class="g3"><div><label>Nashr</label><select id="edition"><option value="java">Java</option></select></div><div><label>Minecraft versiyasi</label><input id="version" value="avto" list="vl" placeholder="avto"><datalist id="vl"><option value="avto"><option value="1.8.9"><option value="1.12.2"><option value="1.16.5"><option value="1.18.2"><option value="1.19.4"><option value="1.20.4"><option value="1.21.1"><option value="1.21.4"><option value="1.21.11"><option value="26.1"><option value="26.2"><option value="26.3"></datalist></div><div><label>Autentifikatsiya</label><select id="auth"><option value="offline">Oflayn (parolsiz)</option></select></div></div>
-<p class="muted">Versiya "avto" bo'lsa, bot server versiyasini o'zi aniqlaydi. Bedrock va litsenziyali (onlayn) akkaunt qo'llab-quvvatlanmaydi.</p>
-<h2 style="margin-top:16px">Harakat tizimi</h2>
-<label>Harakat rejimi</label><select id="mode"><option value="none">Harakatsiz</option><option value="pattern">Ketma-ket (tanlangan harakatlar)</option><option value="random">Tasodifiy</option><option value="coords">Koordinataga borish</option><option value="human">Oddiy o'yinchi (tabiiy harakat)</option></select>
-<label>Harakatlar</label><div class="chk" id="acts"></div>
-<label>Harakat oralig'i (soniya)</label><input id="interval" type="number" value="5" min="1">
-<div class="g3"><div><label>X</label><input id="x" type="number" value="0"></div><div><label>Y</label><input id="y" type="number" value="64"></div><div><label>Z</label><input id="z" type="number" value="0"></div></div>
-<p class="muted">Bot to'g'ri chiziqda yuradi, yo'l qidirmaydi (X va Z ishlatiladi).</p>
-<h2 style="margin-top:16px">Avtomatik chat</h2>
-<div class="chk"><label><input type="checkbox" id="ce"> Chatga yozsin</label><label><input type="checkbox" id="cr" checked> Tasodifiy tartib</label></div>
-<label>Xabarlar (har qatorda bittadan, /buyruq ham mumkin)</label><textarea id="cm" rows="4" placeholder="Salom!&#10;Hammaga yaxshi o'yin!"></textarea>
-<label>Xabarlar oralig'i (soniya)</label><input id="ci" type="number" value="60" min="5">
-<p class="muted">Diqqat: bu yerga parol yozmang, xabarlar fayl ichida saqlanadi.</p>
-<h2 style="margin-top:16px">Qayta ulanish</h2>
-<div class="chk"><label><input type="checkbox" id="rc" checked> Avtomatik qayta ulanish</label></div>
-<div class="g2"><div><label>Maksimal urinishlar (0-20)</label><input id="rmax" type="number" value="5" min="0" max="20"></div><div><label>Kutish (soniya)</label><input id="rdel" type="number" value="30" min="5"></div></div>
-<div class="btns"><button class="pri" id="save">SAQLASH</button><button id="clr">YANGI BOT</button></div></section></div>
-<section class="card"><h2>Bot izi xaritasi</h2><div class="tabs"><select id="mb" style="width:auto"></select><span class="muted" style="align-self:center">Bot yurgan yo'l (X - gorizontal, Z - vertikal)</span></div><canvas id="map"></canvas></section>
-<section class="card"><h2>Jonli konsol</h2><div class="tabs" id="flt"><button class="a" data-f="">Hammasi</button><button data-f="chat">Chat</button><button data-f="err">Xatolar</button><button data-f="ok">Muvaffaqiyat</button><button id="cc">Tozalash</button></div><div id="con"></div>
-<div class="btns"><select id="sb" style="width:auto"></select><input id="sm" placeholder="Bot nomidan chatga yozing yoki /buyruq yuboring" maxlength="256" style="flex:1;min-width:180px"><button class="pri" id="ss">YUBORISH</button></div></section>
-</main><div id="toast"></div>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script><script>
-const $=s=>document.querySelector(s),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const ST={offline:'Oflayn',connecting:'Ulanmoqda',online:'Onlayn',reconnecting:'Qayta ulanmoqda'};
-const AC={forward:'Oldinga',backward:'Orqaga',left:'Chapga',right:"O'ngga",jump:'Sakrash',look:'Atrofga qarash'};
-const MD={none:'Harakatsiz',pattern:'Ketma-ket',random:'Tasodifiy',coords:'Koordinata',human:"Oddiy o'yinchi"};
-function cnt(q,v){const e=$(q);if(e.textContent==v)return;e.textContent=v;e.animate([{transform:'scale(1.45)'},{transform:'scale(1)'}],{duration:450})}
-let lh='';function setList(h){if(h!==lh){lh=h;$('#list').innerHTML=h}}
-function fillSel(){const s=$('#sb'),v=s.value,o=bots.filter(b=>b.status=='online').map(b=>`<option value="${b.id}">${esc(b.cfg.name)}</option>`).join('')||'<option value="">Onlayn bot yo\'q</option>';if(s.dataset.h!==o){s.dataset.h=o;s.innerHTML=o;s.value=v}}
-$('#ss').onclick=()=>so.emit('cmd',{id:$('#sb').value,cmd:'say',text:$('#sm').value},r=>{ack(r);if(r&&r.ok)$('#sm').value=''});
-$('#sm').onkeydown=e=>{if(e.key=='Enter')$('#ss').click()};
-(()=>{const c=$('#bg'),x=c.getContext('2d');let P=[];const rs=()=>{c.width=innerWidth;c.height=innerHeight;P=Array.from({length:Math.min(70,innerWidth/18|0)},()=>({x:Math.random()*c.width,y:Math.random()*c.height,r:Math.random()*2+.6,v:Math.random()*.3+.1}))};rs();addEventListener('resize',rs);
-(function f(){x.clearRect(0,0,c.width,c.height);for(const p of P){p.y-=p.v;if(p.y<-5){p.y=c.height+5;p.x=Math.random()*c.width}x.fillStyle='rgba(239,43,61,.35)';x.beginPath();x.arc(p.x,p.y,p.r,0,7);x.fill()}requestAnimationFrame(f)})()})();
-const DH="__HOST__",DP="__PORT__";
-const so=io(),TR={};
-so.on('connect',()=>{$('#cd').className='dot on';$('#ct').textContent='Jonli aloqa'});
-so.on('disconnect',()=>{$('#cd').className='dot';$('#ct').textContent='Aloqa uzildi'});
-function fmt(s){const h=s/3600|0,m=s%3600/60|0;return(h?h+' soat ':'')+(m?m+' daq ':'')+s%60+' s'}
-function upd(d){d.bots.forEach(b=>{const p=document.querySelector(`.ps[data-id="${b.id}"]`),u=document.querySelector(`.up[data-id="${b.id}"]`);
-if(p)p.textContent=b.pos?`Joylashuv: X ${b.pos.x} Y ${b.pos.y} Z ${b.pos.z}`:"Joylashuv: noma'lum";
-if(u)u.textContent=b.up!=null?' · Onlayn: '+fmt(b.up):'';
-if(b.pos){const t=TR[b.id]=TR[b.id]||[],l=t[t.length-1];if(!l||l.x!=b.pos.x||l.z!=b.pos.z){t.push({x:b.pos.x,z:b.pos.z});if(t.length>300)t.shift()}}});
-const s=$('#mb'),v=s.value,o=d.bots.map(b=>`<option value="${b.id}">${esc(b.cfg.name)}</option>`).join('');if(s.dataset.h!==o){s.dataset.h=o;s.innerHTML=o;if(v)s.value=v}draw()}
-function draw(){const cv=$('#map'),k=devicePixelRatio,w=cv.width=cv.clientWidth*k,h=cv.height=cv.clientHeight*k,x=cv.getContext('2d'),t=TR[$('#mb').value]||[];
-x.strokeStyle='#ffffff10';x.lineWidth=1;for(let i=0;i<=10;i++){x.beginPath();x.moveTo(i*w/10,0);x.lineTo(i*w/10,h);x.stroke();x.beginPath();x.moveTo(0,i*h/10);x.lineTo(w,i*h/10);x.stroke()}
-x.fillStyle='#888';x.font=`${12*k}px system-ui`;if(!t.length){x.fillText("Joylashuv ma'lumoti kutilmoqda...",14,24);return}
-const xs=t.map(p=>p.x),zs=t.map(p=>p.z),cx=(Math.min(...xs)+Math.max(...xs))/2,cz=(Math.min(...zs)+Math.max(...zs))/2,sp=Math.max(20,Math.max(...xs)-Math.min(...xs),Math.max(...zs)-Math.min(...zs))*1.3,sc=Math.min(w,h)/sp,P=p=>[w/2+(p.x-cx)*sc,h/2+(p.z-cz)*sc];
-x.strokeStyle='#e11d2e';x.lineWidth=2*k;x.beginPath();t.forEach((p,i)=>{const[a,b]=P(p);i?x.lineTo(a,b):x.moveTo(a,b)});x.stroke();
-const e=t[t.length-1],[a,b]=P(e);x.fillStyle='#ef2b3d';x.shadowColor='#ef2b3d';x.shadowBlur=18;x.beginPath();x.arc(a,b,6*k,0,7);x.fill();x.shadowBlur=0;x.fillStyle='#bbb';x.fillText(`X ${e.x}   Z ${e.z}`,14,h-12)}
-$('#mb').onchange=draw;addEventListener('resize',draw);
-$('#flt').onclick=e=>{const b=e.target;if(b.id=='cc'){$('#con').innerHTML='';return}if(b.dataset.f===undefined)return;$('#con').dataset.f=b.dataset.f;[...$('#flt').children].forEach(x=>x.classList.toggle('a',x==b))};
-document.addEventListener('mousemove',e=>{const c=e.target.closest&&e.target.closest('.card');if(c){const r=c.getBoundingClientRect();c.style.setProperty('--mx',e.clientX-r.left+'px');c.style.setProperty('--my',e.clientY-r.top+'px')}});let bots=[],tt;
-function toast(m){const t=$('#toast');t.textContent=m;t.className='s';clearTimeout(tt);tt=setTimeout(()=>t.className='',3200)}
-const ack=r=>toast(r&&r.msg?r.msg:'Bajarildi');
-$('#acts').innerHTML=Object.entries(AC).map(([k,v])=>`<label><input type="checkbox" value="${k}" ${k=='forward'||k=='jump'||k=='look'?'checked':''}> ${v}</label>`).join('');
-so.on('connect_error',()=>toast("Ulanish rad etildi. Qayta kiring."));
-so.on('state',d=>{bots=d.bots;cnt('#s1',d.total);cnt('#s2',d.online);cnt('#s3',d.offline);cnt('#s4',d.active);
-setList(bots.length?bots.map(b=>{const off=b.status=='offline';return `<div class="bot ${b.status}"><div class="row"><h3>${esc(b.cfg.name)}</h3><span class="badge">${ST[b.status]}</span></div>
-<div class="muted">${esc(b.cfg.host)}:${b.cfg.port} · Java ${b.cfg.version=='auto'?'avto':b.cfg.version} · ${MD[b.cfg.move.mode]}</div>
-<div class="muted"><span class="ps" data-id="${b.id}"></span> · Qayta ulanish: ${b.attempt}/${b.cfg.reconnect.max}<span class="up" data-id="${b.id}"></span></div>
-<div class="btns" data-id="${b.id}"><button class="pri" data-c="start" ${off?'':'disabled'}>ISHGA TUSHIRISH</button><button data-c="stop" ${off?'disabled':''}>TO'XTATISH</button>
-<button data-c="reconnect">QAYTA ULASH</button><button data-c="disconnect" ${off?'disabled':''}>UZISH</button><button data-c="edit">TAHRIRLASH</button><button data-c="del">O'CHIRISH</button></div></div>`}).join(''):'<p class="muted">Hozircha botlar yo\'q. O\'ngdagi shakl orqali bot qo\'shing.</p>');fillSel();upd(d)});
-function line(e){const c=$('#con'),d=document.createElement('div');d.className=e.lvl;d.textContent=`[${e.t}] [${e.bot}] ${e.msg}`;c.appendChild(d);while(c.children.length>500)c.firstChild.remove();c.scrollTop=c.scrollHeight}
-so.on('log',line);so.on('logs',l=>{$('#con').innerHTML='';l.forEach(line)});
-$('#list').onclick=e=>{const c=e.target.dataset.c,id=e.target.parentNode.dataset.id;if(!c)return;
-if(c=='edit')return fill(bots.find(b=>b.id==id));if(c=='del'){if(confirm("Bot o'chirilsinmi?"))so.emit('delete_bot',id,ack);return}so.emit('cmd',{id,cmd:c},ack)};
-function fill(b){const c=b.cfg;$('#id').value=b.id;for(const k of['name','host','port'])$('#'+k).value=c[k];$('#version').value=c.version=='auto'?'avto':c.version;$('#mode').value=c.move.mode;$('#interval').value=c.move.interval;
-['x','y','z'].forEach(k=>$('#'+k).value=c.move[k]);document.querySelectorAll('#acts input').forEach(i=>i.checked=c.move.actions.includes(i.value));
-$('#ce').checked=c.chat.enabled;$('#cr').checked=c.chat.random;$('#cm').value=c.chat.messages.join('\n');$('#ci').value=c.chat.interval;$('#rc').checked=c.reconnect.enabled;$('#rmax').value=c.reconnect.max;$('#rdel').value=c.reconnect.delay}
-$('#clr').onclick=()=>{$('#id').value='';$('#name').value='';$('#host').value=DH;$('#port').value=DP};
-$('#save').onclick=()=>so.emit('save_bot',{id:$('#id').value||null,name:$('#name').value,host:$('#host').value,port:$('#port').value,edition:$('#edition').value,version:$('#version').value,auth:$('#auth').value,
-move:{mode:$('#mode').value,interval:$('#interval').value,x:$('#x').value,y:$('#y').value,z:$('#z').value,actions:[...document.querySelectorAll('#acts input:checked')].map(i=>i.value)},
-chat:{enabled:$('#ce').checked,random:$('#cr').checked,interval:$('#ci').value,messages:$('#cm').value.split('\n')},reconnect:{enabled:$('#rc').checked,max:$('#rmax').value,delay:$('#rdel').value}},r=>{ack(r);if(r&&r.ok&&!$('#id').value){$('#name').value=''}});
+@app.get("/api/state")
+@login_required
+def api_state():
+    bots = [bot_view(b) for b in list_bots()]
+    last = db.one("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT 1")
+    online = sum(1 for b in bots if b["status"] == "online")
+    return jsonify(bots=bots, stats={
+        "total": len(bots), "online": online, "offline": len(bots) - online,
+        "servers": len({(b["host"], b["port"]) for b in bots}),
+        "last": last})
+
+
+@app.get("/api/compat")
+@login_required
+def api_compat():
+    v = (request.args.get("version") or "").strip().lower()
+    if v != "auto" and not VER_RE.match(v):
+        return jsonify(error="Versiya noto'g'ri."), 400
+    _, ok, msg = compat(v)
+    return jsonify(ok=ok, message=msg)
+
+
+@app.post("/api/bots")
+@login_required
+def api_create():
+    data = request.get_json(silent=True) or {}
+    clean, err = validate_bot_input(data.get("host"), data.get("port"), data.get("nick"), data.get("version"))
+    if err:
+        return jsonify(error=err), 400
+    try:
+        bid = create_bot(ADMIN_ID, **clean)
+    except sqlite3.IntegrityError:
+        return jsonify(error="Bunday bot allaqachon mavjud."), 409
+    log_event(bid, "Bot sozlandi")
+    return jsonify(bot=bot_view(get_bot(bid))), 201
+
+
+@app.post("/api/bots/<int:bid>/<action>")
+@login_required
+def api_action(bid, action):
+    get_bot_or_404(bid)
+    if action == "start":
+        ok, msg = manager.start(bid)
+    elif action == "stop":
+        ok, msg = manager.stop(bid)
+    elif action == "restart":
+        ok, msg = manager.restart(bid)
+    elif action in ("pause", "resume"):
+        ok = manager.set_paused(bid, action == "pause")
+        msg = "Bajarildi." if ok else "Bot ishlamayapti."
+    else:
+        abort(404, description="Noma'lum amal.")
+    return jsonify(ok=ok, message=msg), (200 if ok else 409)
+
+
+@app.post("/api/bots/<int:bid>/settings")
+@login_required
+def api_settings(bid):
+    get_bot_or_404(bid)
+    d = request.get_json(silent=True) or {}
+    upd = {}
+    try:
+        if "walk" in d:
+            upd["walk"] = 1 if d["walk"] else 0
+        if "jump" in d:
+            upd["jump"] = 1 if d["jump"] else 0
+        if "speed" in d:
+            s = float(d["speed"])
+            if not 0.2 <= s <= 1.5:
+                return jsonify(error="Tezlik 0.2 dan 1.5 gacha bo'lishi kerak."), 400
+            upd["speed"] = s
+        if "interval" in d:
+            i = float(d["interval"])
+            if not 2 <= i <= 120:
+                return jsonify(error="Interval 2 dan 120 soniyagacha bo'lishi kerak."), 400
+            upd["move_interval"] = i
+    except (TypeError, ValueError):
+        return jsonify(error="Qiymat noto'g'ri."), 400
+    update_bot(bid, **upd)
+    return jsonify(bot=bot_view(get_bot(bid)))
+
+
+@app.delete("/api/bots/<int:bid>")
+@login_required
+def api_delete(bid):
+    get_bot_or_404(bid)
+    manager.stop(bid)
+    delete_bot(bid)
+    return jsonify(ok=True)
+
+
+@app.get("/api/bots/<int:bid>/logs")
+@login_required
+def api_logs(bid):
+    get_bot_or_404(bid)
+    return jsonify(logs=get_logs(bid, 200))
+
+
+@app.delete("/api/bots/<int:bid>/logs")
+@login_required
+def api_clear_logs(bid):
+    get_bot_or_404(bid)
+    db.execute("DELETE FROM logs WHERE bot_id=?", (bid,))
+    return jsonify(ok=True)
+
+
+@app.get("/api/events")
+@login_required
+def api_events():
+    q = hub.subscribe()
+
+    def gen():
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                try:
+                    yield f"data: {json.dumps(q.get(timeout=15))}\n\n"
+                except queue.Empty:
+                    yield ": ping\n\n"
+        finally:
+            hub.unsubscribe(q)
+
+    return Response(gen(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ============================================================================
+# 9. HTML / CSS / JS (hammasi app.py ichida)
+# ============================================================================
+BASE_CSS = """
+:root{--bg:#07070a;--bg2:#101015;--card:rgba(255,255,255,.045);--line:rgba(255,255,255,.09);--red:#ff2d3d;--red2:#b4101e;
+--silver:#d5d9e0;--mute:#8b909b;--ok:#2ee59d;--warn:#ffb020;color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+body{font-family:Inter,"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--silver);min-height:100vh;overflow-x:hidden}
+body::before,body::after{content:"";position:fixed;width:520px;height:520px;border-radius:50%;filter:blur(120px);opacity:.28;z-index:0;pointer-events:none;animation:drift 18s ease-in-out infinite alternate}
+body::before{background:var(--red2);top:-160px;left:-120px}
+body::after{background:#394055;bottom:-200px;right:-120px;animation-delay:-9s}
+@keyframes drift{to{transform:translate(90px,70px) scale(1.15)}}
+.glass{background:var(--card);border:1px solid var(--line);border-radius:18px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);box-shadow:0 10px 40px rgba(0,0,0,.35)}
+.btn{border:1px solid var(--line);background:rgba(255,255,255,.06);color:var(--silver);padding:9px 14px;border-radius:11px;cursor:pointer;font-weight:600;font-size:13px;transition:.2s;position:relative;overflow:hidden}
+.btn:hover{transform:translateY(-1px);border-color:rgba(255,255,255,.25)}
+.btn.red{background:linear-gradient(135deg,var(--red),var(--red2));border:0;color:#fff;box-shadow:0 6px 22px rgba(255,45,61,.35)}
+.btn.red::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.28) 50%,transparent 70%);transform:translateX(-120%);transition:.6s}
+.btn.red:hover::after{transform:translateX(120%)}
+.btn.sm{padding:6px 10px;font-size:12px}
+input,select{width:100%;background:rgba(0,0,0,.4);border:1px solid var(--line);border-radius:11px;color:var(--silver);padding:11px 13px;font-size:14px;outline:0;transition:.2s}
+input:focus,select:focus{border-color:var(--red);box-shadow:0 0 0 3px rgba(255,45,61,.18)}
+label{font-size:12px;color:var(--mute);display:block;margin:12px 0 6px;letter-spacing:.04em;text-transform:uppercase}
+"""
+
+LOGIN_HTML = """<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MindStudio — Kirish</title><style>""" + BASE_CSS + """
+.wrap{position:relative;z-index:1;min-height:100vh;display:grid;place-items:center;padding:20px}
+.box{width:100%;max-width:400px;padding:36px;animation:in .6s ease}
+@keyframes in{from{opacity:0;transform:translateY(18px)}}
+h1{font-size:26px;color:#fff;margin-bottom:4px}h1 b{color:var(--red)}p{color:var(--mute);font-size:13px;margin-bottom:10px}
+.err{color:#ff6b76;font-size:13px;margin-top:12px;min-height:18px}
+</style></head><body><div class="wrap"><form class="box glass" method="post" action="/login">
+<h1>Mind<b>Studio</b> AFK</h1><p>Boshqaruv paneliga kirish</p>
+<input type="hidden" name="csrf" value="__CSRF__">
+<label>Parol</label><input type="password" name="password" autofocus required autocomplete="current-password">
+<button class="btn red" style="width:100%;margin-top:18px;padding:12px">Kirish</button>
+<div class="err">__ERROR__</div></form></div></body></html>"""
+
+APP_HTML = """<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MindStudio AFK Boshqaruv</title><style>""" + BASE_CSS + """
+.app{position:relative;z-index:1;display:grid;grid-template-columns:230px 1fr;min-height:100vh}
+nav{padding:22px 16px;border-right:1px solid var(--line);background:rgba(8,8,12,.7);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px}
+.logo{font-size:20px;font-weight:800;color:#fff;margin:0 8px 22px}.logo b{color:var(--red)}.logo small{display:block;font-size:10px;color:var(--mute);letter-spacing:.2em;font-weight:500}
+nav a{display:flex;gap:10px;align-items:center;padding:11px 12px;border-radius:12px;color:var(--mute);text-decoration:none;font-weight:600;font-size:14px;cursor:pointer;transition:.2s}
+nav a svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.8}
+nav a:hover{background:rgba(255,255,255,.05);color:#fff}
+nav a.on{background:linear-gradient(135deg,rgba(255,45,61,.22),rgba(255,45,61,.05));color:#fff;box-shadow:inset 3px 0 0 var(--red)}
+.sp{flex:1}
+main{padding:30px;max-width:1200px;width:100%}
+h2{font-size:24px;color:#fff;margin-bottom:4px}.sub{color:var(--mute);font-size:13px;margin-bottom:22px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:22px}
+.stat{padding:20px;animation:in .5s ease both}.stat .n{font-size:34px;font-weight:800;color:#fff}.stat .l{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.stat.red .n{color:var(--red)}.stat .t{font-size:13px;margin-top:6px;color:var(--silver);word-break:break-word}
+@keyframes in{from{opacity:0;transform:translateY(14px)}}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:16px}
+.bot{padding:20px;transition:.25s;animation:in .5s ease both}.bot:hover{transform:translateY(-4px);border-color:rgba(255,45,61,.45)}
+.bot h3{color:#fff;font-size:18px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:13px;margin:14px 0}.kv span:nth-child(odd){color:var(--mute)}
+.badge{font-size:11px;padding:4px 10px;border-radius:99px;font-weight:700;display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line)}
+.badge i{width:7px;height:7px;border-radius:50%;background:var(--mute)}
+.badge.online{color:var(--ok);border-color:rgba(46,229,157,.4)}.badge.online i{background:var(--ok);animation:pulse 1.6s infinite}
+.badge.connecting{color:var(--warn)}.badge.connecting i{background:var(--warn);animation:pulse 1s infinite}
+.badge.error{color:#ff6b76}.badge.error i{background:#ff6b76}.badge.disconnected{color:var(--warn)}
+@keyframes pulse{50%{box-shadow:0 0 0 6px transparent;opacity:.5}}
+.acts{display:flex;flex-wrap:wrap;gap:7px}
+.form{padding:26px;max-width:560px}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.hint{font-size:12px;margin-top:6px;color:var(--mute)}.hint.bad{color:var(--warn)}.hint.ok{color:var(--ok)}
+.feed{padding:8px;max-height:65vh;overflow:auto}.ev{padding:9px 12px;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:10px;animation:in .3s ease}
+.ev time{color:var(--mute);font-variant-numeric:tabular-nums}.ev b{color:#fff}.ev.error{color:#ff8b94}.ev.warn{color:var(--warn)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;place-items:center;z-index:50;padding:16px}.modal.on{display:grid}
+.modal .glass{width:100%;max-width:720px;padding:22px;background:#0d0d12}
+pre{background:#000;border:1px solid var(--line);border-radius:12px;padding:12px;max-height:50vh;overflow:auto;font-size:12px;line-height:1.6;margin:14px 0;white-space:pre-wrap}
+.toast{position:fixed;right:18px;bottom:18px;padding:12px 18px;border-radius:12px;background:#15151b;border:1px solid var(--red);color:#fff;z-index:99;font-size:14px;animation:in .3s}
+.empty{padding:50px;text-align:center;color:var(--mute)}
+@media(max-width:800px){.app{grid-template-columns:1fr}nav{position:fixed;bottom:0;top:auto;height:auto;flex-direction:row;z-index:20;width:100%;border-top:1px solid var(--line);border-right:0;padding:8px;justify-content:space-around}
+.logo,.sp,nav form{display:none}nav a{flex-direction:column;font-size:10px;padding:6px 8px;gap:3px}main{padding:18px 14px 100px}.row{grid-template-columns:1fr}}
+</style></head><body><div class="app">
+<nav><div class="logo">Mind<b>Studio</b><small>AFK BOSHQARUV</small></div>
+<a data-p="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v10H3z"/></svg>Bosh sahifa</a>
+<a data-p="bots"><svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 13h.01M15 13h.01"/></svg>Mening botlarim</a>
+<a data-p="new"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>Yangi bot</a>
+<a data-p="mon"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Monitoring</a>
+<div class="sp"></div><form method="post" action="/logout"><input type="hidden" name="csrf" value="__CSRF__"><button class="btn" style="width:100%">Chiqish</button></form></nav>
+<main id="main"></main></div>
+<div class="modal" id="modal"><div class="glass"><h3 id="mt" style="color:#fff"></h3><pre id="mp"></pre>
+<div class="acts"><button class="btn sm" id="mr">🔄 Yangilash</button><button class="btn sm" id="mc">🧹 Loglarni tozalash</button><button class="btn sm" id="mx">Yopish</button></div></div></div>
+<script>
+const CSRF="__CSRF__",ADMIN="__ADMIN__",VERS=__VERSIONS__,DEF=__DEFAULTS__;
+const ST={stopped:"To'xtatilgan",connecting:"Ulanmoqda",online:"Ulangan",error:"Xatolik",disconnected:"Uzilgan"};
+let S={bots:[],stats:{}},page=location.hash.slice(1)||"home",feed=[],logBot=null,t0=null;
+const $=s=>document.querySelector(s);
+function h(tag,a={},...k){const e=document.createElement(tag);for(const[x,v]of Object.entries(a)){if(x==="class")e.className=v;else if(x.startsWith("on"))e.addEventListener(x.slice(2),v);else e.setAttribute(x,v)}
+for(const c of k.flat()){if(c==null)continue;e.append(c.nodeType?c:document.createTextNode(String(c)))}return e}
+async function api(p,m="GET",b){const r=await fetch(p,{method:m,credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":CSRF},body:b?JSON.stringify(b):undefined});
+let d={};try{d=await r.json()}catch(e){}if(r.status===401){location="/login";throw new Error("auth")}if(!r.ok)throw new Error(d.error||d.message||"Xatolik yuz berdi");return d}
+function toast(m){const t=h("div",{class:"toast"},m);document.body.append(t);setTimeout(()=>t.remove(),3200)}
+const tm=ts=>new Date(ts*1000).toLocaleTimeString("uz-UZ",{hour12:false});
+function dur(s){s=Math.max(0,Math.floor(s));const H=Math.floor(s/3600),M=Math.floor(s%3600/60),X=s%60;return H?`${H}s ${M}d ${X}s`:M?`${M}d ${X}s`:`${X}s`}
+async function load(){const d=await api("/api/state");S=d;render()}
+async function act(id,a){try{const r=await api(`/api/bots/${id}/${a}`,"POST");toast(r.message);setTimeout(load,700)}catch(e){toast(e.message)}}
+async function setx(id,o){try{await api(`/api/bots/${id}/settings`,"POST",o);load()}catch(e){toast(e.message)}}
+async function del(id,n){if(!confirm(n+" botini o'chirasizmi?"))return;try{await api(`/api/bots/${id}`,"DELETE");toast("Bot o'chirildi");load()}catch(e){toast(e.message)}}
+async function showLogs(id,nick){logBot=id;$("#mt").textContent="📜 "+nick+" — loglar";$("#modal").classList.add("on");
+try{const d=await api(`/api/bots/${id}/logs`);$("#mp").textContent=d.logs.map(l=>`[${tm(l.ts)}] ${l.msg}`).join("\\n")||"Loglar yo'q.";$("#mp").scrollTop=1e9}catch(e){toast(e.message)}}
+$("#mx").onclick=()=>{$("#modal").classList.remove("on");logBot=null};
+$("#mr").onclick=()=>{const b=S.bots.find(x=>x.id===logBot);if(b)showLogs(b.id,b.nick)};
+$("#mc").onclick=async()=>{if(!logBot)return;await api(`/api/bots/${logBot}/logs`,"DELETE");$("#mp").textContent="Loglar tozalandi.";toast("Loglar tozalandi")};
+function badge(s){return h("span",{class:"badge "+s},h("i"),ST[s]||s)}
+function card(b){const u=h("span",{class:"up","data-since":b.connected_since||""},b.connected_since?dur(Date.now()/1000-b.connected_since):"—");
+return h("div",{class:"bot glass"},h("h3",{},"🤖 "+b.nick,badge(b.status)),
+h("div",{class:"kv"},h("span",{},"Server"),h("span",{},b.host),h("span",{},"Port"),h("span",{},b.port),h("span",{},"Versiya"),h("span",{},b.version),
+h("span",{},"Davomiyligi"),u,h("span",{},"Koordinata"),h("span",{},b.pos?b.pos.map(x=>x.toFixed(1)).join(", "):"—"),h("span",{},"Egasi (TG ID)"),h("span",{},b.owner_id)),
+h("div",{class:"acts"},h("button",{class:"btn red sm",onclick:()=>act(b.id,"start")},"▶ Ishga tushirish"),h("button",{class:"btn sm",onclick:()=>act(b.id,"stop")},"⏹ To'xtatish"),
+h("button",{class:"btn sm",onclick:()=>act(b.id,"restart")},"🔄 Qayta ulash"),h("button",{class:"btn sm",onclick:()=>showLogs(b.id,b.nick)},"📜 Loglar")),
+h("div",{class:"acts",style:"margin-top:8px"},h("button",{class:"btn sm",onclick:()=>setx(b.id,{walk:!b.walk})},"🚶 Yurish "+(b.walk?"✅":"❌")),
+h("button",{class:"btn sm",onclick:()=>setx(b.id,{jump:!b.jump})},"🦘 Sakrash "+(b.jump?"✅":"❌")),
+h("button",{class:"btn sm",onclick:()=>act(b.id,b.paused?"resume":"pause")},b.paused?"▶ Davom":"⏸ Pauza"),
+h("button",{class:"btn sm",onclick:()=>del(b.id,b.nick)},"🗑")))}
+function home(){const s=S.stats,l=s.last;return h("div",{},h("h2",{},"Bosh sahifa"),h("p",{class:"sub"},"Barcha botlar umumiy ko'rinishi (Telegram bilan bir xil holat)"),
+h("div",{class:"stats"},[["Jami botlar",s.total,"red"],["Ulangan botlar",s.online,""],["Ulanmagan botlar",s.offline,""],["Jami serverlar",s.servers,""]].map(x=>h("div",{class:"stat glass "+x[2]},h("div",{class:"n"},x[1]??0),h("div",{class:"l"},x[0]))),
+h("div",{class:"stat glass"},h("div",{class:"l"},"Oxirgi faoliyat"),h("div",{class:"t"},l?`${tm(l.ts)} — ${l.msg}`:"Hali faoliyat yo'q"))),
+S.bots.length?h("div",{class:"grid"},S.bots.slice(0,3).map(card)):h("div",{class:"empty glass"},"Hali bot yo'q. «Yangi bot» bo'limidan yarating."))}
+function bots(){return h("div",{},h("h2",{},"Mening botlarim"),h("p",{class:"sub"},"Har bir bot uchun alohida boshqaruv"),
+S.bots.length?h("div",{class:"grid"},S.bots.map(card)):h("div",{class:"empty glass"},"Hali bot yo'q."))}
+function form(){const f={};const mk=(k,l,v,t="text")=>{f[k]=h("input",{type:t,value:v,id:"f_"+k,autocomplete:"off"});return h("div",{},h("label",{},l),f[k])};
+const sel=h("select",{id:"f_version"},[h("option",{value:"auto"},"auto (serverdan aniqlash)"),h("option",{value:DEF.version},DEF.version+" (standart)"),...VERS.map(v=>h("option",{value:v},v))]);
+const hint=h("div",{class:"hint"},"");
+const chk=async()=>{try{const r=await api("/api/compat?version="+encodeURIComponent(sel.value));hint.textContent=r.message;hint.className="hint "+(r.ok===false?"bad":"ok")}catch(e){}};sel.onchange=chk;setTimeout(chk,0);
+const go=async()=>{const b={host:f.host.value.trim(),port:f.port.value.trim(),nick:f.nick.value.trim(),version:sel.value};
+if(!/^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(b.host))return toast("Server IP/manzili noto'g'ri");
+const p=+b.port;if(!(p>=1&&p<=65535))return toast("Port 1-65535 oralig'ida bo'lishi kerak");
+if(!/^[A-Za-z0-9_]{3,16}$/.test(b.nick))return toast("Nik 3-16 belgi: harf, raqam, _");
+try{await api("/api/bots","POST",b);toast("✅ Bot yaratildi");location.hash="bots";await load()}catch(e){toast(e.message)}};
+return h("div",{},h("h2",{},"Yangi bot yaratish"),h("p",{class:"sub"},"Minecraft Java serveri ma'lumotlarini kiriting"),
+h("div",{class:"form glass"},mk("host","Server IP",DEF.host),h("div",{class:"row"},mk("port","Server porti",DEF.port,"number"),mk("nick","Bot niki",DEF.nick)),
+h("label",{},"Minecraft versiyasi"),sel,hint,h("button",{class:"btn red",style:"width:100%;margin-top:20px;padding:12px",onclick:go},"Botni yaratish")))}
+function mon(){const box=h("div",{class:"feed glass",id:"feed"});feed.forEach(e=>box.append(evRow(e)));if(!feed.length)box.append(h("div",{class:"empty"},"Real vaqt hodisalari shu yerda ko'rinadi..."));
+return h("div",{},h("h2",{},"Bot monitoringi"),h("p",{class:"sub"},"Jonli hodisalar (SSE)"),box)}
+function evRow(e){return h("div",{class:"ev "+e.level},h("time",{},tm(e.ts)),h("b",{},e.nick),h("span",{},e.msg))}
+function render(){document.querySelectorAll("nav a").forEach(a=>a.classList.toggle("on",a.dataset.p===page));
+const m=$("#main");if(page==="new"&&m.firstChild&&m.dataset.p==="new"&&document.activeElement&&m.contains(document.activeElement))return;
+m.dataset.p=page;m.replaceChildren({home,bots,new:form,mon}[page]?.()||home())}
+document.querySelectorAll("nav a").forEach(a=>a.onclick=()=>{location.hash=a.dataset.p});
+addEventListener("hashchange",()=>{page=location.hash.slice(1)||"home";render()});
+let timer=null;const later=()=>{clearTimeout(timer);timer=setTimeout(load,400)};
+function sse(){const es=new EventSource("/api/events");es.onmessage=m=>{const e=JSON.parse(m.data);
+if(e.type==="log"){feed.push(e);if(feed.length>200)feed.shift();const f=$("#feed");if(f){const em=f.querySelector(".empty");em&&em.remove();f.append(evRow(e));f.scrollTop=1e9}
+if(logBot===e.bot_id){$("#mp").textContent+=`\\n[${tm(e.ts)}] ${e.msg}`;$("#mp").scrollTop=1e9}}
+if(e.type==="status"||(e.type==="log"&&page!=="new"))later()}}
+setInterval(()=>document.querySelectorAll(".up").forEach(u=>{const s=+u.dataset.since;if(s)u.textContent=dur(Date.now()/1000-s)}),1000);
+load();sse();
 </script></body></html>"""
 
-load()
-if not (HOST_RE.match(SERVER_HOST.lower()) and 1 <= SERVER_PORT <= 65535):
-    SERVER_HOST, SERVER_PORT = "", 25565
-elif not BOTS:
+
+# ============================================================================
+# 10. ISHGA TUSHIRISH
+# ============================================================================
+def main():
+    init_db(DB_PATH)
+    configure_app()
+    db.execute("UPDATE bots SET status='stopped'")  # oldingi jarayondan qolgan holatlarni tozalash
+    if not DASHBOARD_PASSWORD:
+        logger.warning("DASHBOARD_PASSWORD o'rnatilmagan: veb-panelga kirish o'chirilgan.")
+    if TELEGRAM_BOT_TOKEN and HAVE_PTB:
+        threading.Thread(target=run_telegram, daemon=True, name="telegram").start()
+    elif not HAVE_PTB:
+        logger.error("python-telegram-bot o'rnatilmagan: pip install -r requirements.txt")
+    else:
+        logger.warning("TELEGRAM_BOT_TOKEN o'rnatilmagan: Telegram bot ishga tushmaydi, faqat veb-panel ishlaydi.")
+    logger.info("Veb-panel: http://%s:%s", HOST, PORT)
     try:
-        _m, _c, _r = (SET.get(k) if isinstance(SET.get(k), dict) else {} for k in ("move", "chat", "reconnect"))
-        _b = clean({"name": os.environ.get("BOT_NAME") or str(SET.get("name") or "") or "MindBot01", "host": SERVER_HOST, "port": SERVER_PORT,
-                    "version": SET.get("version", "auto"), "move": {"mode": "human", **_m}, "chat": _c, "reconnect": _r})
-        BOTS["asosiy"] = Bot("asosiy", _b); persist()
-    except ValueError as e: print("[OGOHLANTIRISH] standart bot yaratilmadi:", e, flush=True)
-SERVER_HOST = SERVER_HOST.lower()
-atexit.register(shutdown)
-socketio.start_background_task(ticker)
-if PING_URL and PING_EVERY: threading.Thread(target=self_ping, daemon=True).start()
+        app.run(host=HOST, port=PORT, threaded=True, use_reloader=False)
+    finally:
+        manager.stop_all()
+
 
 if __name__ == "__main__":
-    socketio.run(app, host="0.0.0.0", port=PORT, allow_unsafe_werkzeug=True)
+    main()
